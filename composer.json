@@ -23,7 +23,7 @@
     "require": {
         "php": "^8.3",
         "silverstripe/framework": "^6.0",
-        "silvershop/core": "^6",
+        "silvershop/core": "^6.2",
         "silvershop-suite/ledger": "*@dev",
         "dompdf/dompdf": "^3.0",
         "lekoala/silverstripe-cms-actions": "^2.0"
