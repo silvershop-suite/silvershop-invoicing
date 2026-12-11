@@ -501,7 +501,8 @@ class VatTableTest extends SapphireTest
             . '<td class="num">$0.00</td>',
             $html
         );
-        $this->assertStringContainsString('Art. 196', $html);
+        // The row says it, so no note of its own.
+        $this->assertStringNotContainsString('doc__note--reverse-charge', $html);
 
         $this->refund($payment, 20);
         [$memo] = $this->memos($order);
@@ -542,8 +543,8 @@ class VatTableTest extends SapphireTest
     }
 
     /**
-     * The VAT of each rate, of all issued invoices, as silvershop-suite/vat-compliance's "VAT by rate" counts it: from the VAT
-     * summary. Its report doesn't take credit memos off yet, so they aren't in this either.
+     * The VAT of each rate, of all issued invoices, as the VAT summaries count it; and silvershop-suite/vat-compliance's "VAT by
+     * rate" (since 1.5 from the VAT tables of the invoices minus those of the credit memos).
      */
     private function assertReportCounts(): void
     {
@@ -573,11 +574,26 @@ class VatTableTest extends SapphireTest
 
         $class = 'SilverShop\\VatCompliance\\Report\\VatByRateReport';
         if (class_exists($class)) {
-            $rows = [];
-            foreach ((new $class())->sourceRecords([]) as $row) {
-                $rows[$row->Rate] = $row->Vat;
+            // Invoices minus credit memos: the VAT per rate, and everything without VAT together.
+            $expected = ['without VAT' => 0];
+            foreach ([1 => ShopInvoice::class, -1 => ShopCreditMemo::class] as $sign => $documentClass) {
+                foreach ($documentClass::get()->filter('Status', 'Issued') as $document) {
+                    foreach ($document->VatTable()?->Rows ?? [] as $row) {
+                        $isRate = $row->RateValue > 0 && Amount::cents($row->Vat->getValue()) !== 0;
+                        $key = $isRate ? $row->Rate : 'without VAT';
+                        $expected[$key] = ($expected[$key] ?? 0) + $sign * Amount::cents($isRate ? $row->Vat->getValue() : $row->Net->getValue());
+                    }
+                }
             }
-            $this->assertSame($counted, $rows, 'vat-compliance\'s VAT by rate');
+            $rows = ['without VAT' => 0];
+            foreach ((new $class())->sourceRecords([]) as $row) {
+                $isRate = str_ends_with((string) $row->What, '%') && (int) round((float) $row->Vat * 100) !== 0;
+                $key = $isRate ? (string) $row->What : 'without VAT';
+                $rows[$key] = ($rows[$key] ?? 0) + (int) round((float) ($isRate ? $row->Vat : $row->Net) * 100);
+            }
+            ksort($rows);
+            ksort($expected);
+            $this->assertSame($expected, $rows, 'vat-compliance\'s VAT by rate');
         }
     }
 

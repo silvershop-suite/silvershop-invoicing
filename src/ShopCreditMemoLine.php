@@ -19,6 +19,14 @@ use SilverStripe\ORM\DataObject;
  * @property float  $Amount
  * @property float  $UnitAmount
  * @property float  $TaxRate
+ * @property ?string $TaxCategory
+ * @property ?string $ExemptionCode
+ * @property ?string $ExemptionText
+ * @property ?string $TaxCountry
+ * @property float  $UnitNet
+ * @property bool   $FollowsGoods
+ * @property bool   $IsService
+ * @property ?string $InvoiceLinePart
  * @property int    $OrderItemID
  * @property int    $OrderModifierID
  */
@@ -41,6 +49,17 @@ class ShopCreditMemoLine extends DataObject
         'UnitAmount' => ShopCurrency::class,
         'Amount' => ShopCurrency::class,
         'TaxRate' => 'Decimal(6,4)', // VAT rate of the source product (0.09 / 0.21); 0 for non-item lines
+        // Since 1.4, see Tax\TaxDecision. NULL on an older line, which is read as before.
+        'TaxCategory' => 'Varchar(2)', // EN 16931 / UNCL5305: S, Z, E, AE, K, G, O, F (margin)
+        'ExemptionCode' => 'Varchar(30)', // VATEX, where one exists
+        'ExemptionText' => 'Varchar(255)',
+        'TaxCountry' => 'Varchar(2)',
+        'UnitNet' => 'Decimal(19,4)', // the unit price without VAT; 0 on an older line
+        'FollowsGoods' => 'Boolean', // costs whose VAT follows the goods (shipping), see Tax\AncillaryCosts
+        'IsService' => 'Boolean',
+        // Costs that followed the goods on the invoice are credited per part, with the VAT each part had: the group of
+        // the part (see DocumentVat::partsOfFollowing()).
+        'InvoiceLinePart' => 'Varchar(40)',
         'Sort' => 'Int',
     ];
 
@@ -71,7 +90,9 @@ class ShopCreditMemoLine extends DataObject
 
     public function openKey(): string
     {
-        return $this->InvoiceLineID > 0 ? 'line-' . $this->InvoiceLineID : '';
+        $part = (string) $this->getField('InvoiceLinePart');
+
+        return $this->InvoiceLineID > 0 ? 'line-' . $this->InvoiceLineID . ($part !== '' ? '|' . $part : '') : '';
     }
 
     /**

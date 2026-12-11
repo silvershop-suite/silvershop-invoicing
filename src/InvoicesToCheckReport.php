@@ -32,8 +32,9 @@ class InvoicesToCheckReport extends Report
     {
         return _t(
             self::class . '.DESCRIPTION',
-            'Orders of which more is invoiced than they cost, or more is paid than is invoiced. This list changes nothing. If an '
-            . 'order has an invoice too many, open that invoice and press Cancel invoice: that makes a credit memo.'
+            'Orders of which more is invoiced than they cost, or more is paid than is invoiced, and documents that could not '
+            . 'issue themselves. This list changes nothing. If an order has an invoice too many, open that invoice and press '
+            . 'Cancel invoice: that makes a credit memo.'
         );
     }
 
@@ -53,11 +54,11 @@ class InvoicesToCheckReport extends Report
                 'Link' => OrdersAdmin::singleton()->getCMSEditLinkForManagedDataObject($order),
                 'Reference' => $order->Reference,
                 'Customer' => $order->Name,
-                'Problem' => $tooMuch > 0
+                'Problem' => self::heldProblem($order) ?? ($tooMuch > 0
                     ? _t(self::class . '.TOO_MUCH', '{amount} too much invoiced', ['amount' => Amount::nice($tooMuch)])
                     : _t(self::class . '.NOT_INVOICED', '{amount} paid and not invoiced', [
                         'amount' => Amount::nice(min($balance->paid(), $balance->total()) - $balance->invoiced()),
-                    ]),
+                    ])),
                 'Total' => Amount::nice($balance->total()),
                 'Invoiced' => Amount::nice($balance->invoiced()),
                 'Paid' => Amount::nice($balance->paid()),
@@ -124,7 +125,8 @@ class InvoicesToCheckReport extends Report
         $total = 'COALESCE("SilverShop_Order"."Total", 0)';
         // A shop that makes its invoices itself, per delivery, has paid orders that aren't invoiced yet all the time.
         $isAutomatic = ShopInvoice::config()->get('auto_invoice_on_capture')
-            && SiteConfig::current_site_config()->InvoiceAutoOnCapture;
+            && SiteConfig::current_site_config()->InvoiceAutoOnCapture
+            && CountryProfile::current()->issueOn() === 'payment';
         $notInvoiced = $isAutomatic
             ? ' OR (COALESCE("Sums"."Paid", 0) - (' . $invoiced . ') > 0.004 AND ' . $total . ' - (' . $invoiced . ') > 0.004'
                 . ' AND "SilverShop_Order"."Status" NOT IN (\'AdminCancelled\', \'MemberCancelled\'))'
@@ -152,6 +154,36 @@ class InvoicesToCheckReport extends Report
             WHERE ($invoiced) - $total > 0.004$notInvoiced
             SQL);
 
-        return array_map('intval', $query->column('ID'));
+        return array_values(array_unique([...array_map('intval', $query->column('ID')), ...self::heldOrderIDs()]));
+    }
+
+    /**
+     * Orders with a document that should have issued itself, but that the checks kept a draft (see DocumentValidator).
+     *
+     * @return list<int>
+     */
+    public static function heldOrderIDs(): array
+    {
+        $ids = [];
+        foreach ([ShopInvoice::class, ShopCreditMemo::class] as $class) {
+            $ids = [...$ids, ...$class::get()->filter('Status', 'Draft')->exclude('IssueProblem', [null, ''])->column('OrderID')];
+        }
+
+        return array_values(array_unique(array_map('intval', $ids)));
+    }
+
+    /**
+     * What a held draft of the order says, or null.
+     */
+    private static function heldProblem(Order $order): ?string
+    {
+        foreach ([ShopInvoice::class, ShopCreditMemo::class] as $class) {
+            $draft = $class::get()->filter(['OrderID' => $order->ID, 'Status' => 'Draft'])->exclude('IssueProblem', [null, ''])->first();
+            if ($draft) {
+                return _t(self::class . '.HELD', 'A draft that could not be issued: {problem}', ['problem' => $draft->IssueProblem]);
+            }
+        }
+
+        return null;
     }
 }

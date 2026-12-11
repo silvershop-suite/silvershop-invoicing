@@ -9,6 +9,7 @@ use SilverStripe\Core\Validation\ValidationException;
 use SilverStripe\Forms\LiteralField;
 use SilverStripe\Omnipay\Model\Payment;
 use SilverStripe\ORM\DataObject;
+use SilverStripe\ORM\FieldType\DBField;
 
 /**
  * An immutable credit memo: the refund counterpart of a {@link ShopInvoice}. A numbered document for what is taken off an
@@ -19,6 +20,10 @@ use SilverStripe\ORM\DataObject;
  * @property ?string $Reason
  * @property ?string $PaymentStatus
  * @property float  $ToCredit
+ * @property ?string $OriginalInvoiceNumber
+ * @property ?string $OriginalInvoiceDate
+ * @property ?string $IssueProblem
+ * @property bool   $SmallBusiness
  * @property int    $OrderID
  * @property int    $PaymentID
  * @property int    $InvoiceID
@@ -49,6 +54,14 @@ class ShopCreditMemo extends DataObject
         'PaymentStatus' => 'Varchar(20)',
         // Only for a draft that was made for a refund: what its lines have to add up to.
         'ToCredit' => ShopCurrency::class,
+        // For an order that was invoiced outside this module: the invoice this memo corrects (article 219 of Directive
+        // 2006/112/EC). Without it, such a memo stays a draft.
+        'OriginalInvoiceNumber' => 'Varchar(30)',
+        'OriginalInvoiceDate' => 'Date',
+        // Why a draft that should have issued itself (at a refund) is still a draft, see DocumentValidator.
+        'IssueProblem' => 'Text',
+        // Issued under the small business scheme: no VAT on it.
+        'SmallBusiness' => 'Boolean',
     ];
 
     // A refund that isn't clear gives a draft, see CreditMemoService. Code that makes a memo itself issues it.
@@ -164,7 +177,36 @@ class ShopCreditMemo extends DataObject
 
         return $invoice->exists()
             ? $invoice->Lines()->filter('Kind', 'Tax')->exists()
-            : !$order->exists() || !$order->ReverseCharge;
+            : !$order->exists() || !$order->ReverseCharge || DocumentVat::hasReversedCategory($this->Lines());
+    }
+
+    /**
+     * Whether it says which invoice made outside this module it corrects.
+     */
+    public function hasOriginalInvoice(): bool
+    {
+        return trim((string) $this->OriginalInvoiceNumber) !== '' && (string) $this->OriginalInvoiceDate !== '';
+    }
+
+    /**
+     * The number of the invoice it corrects: of this module, or made elsewhere.
+     */
+    public function OriginalNumber(): string
+    {
+        $invoice = $this->Invoice();
+
+        return $invoice->exists() ? (string) $invoice->Number : trim((string) $this->OriginalInvoiceNumber);
+    }
+
+    /**
+     * The date of that invoice (article 219; the UK and Singapore ask for it too).
+     */
+    public function OriginalDate(): ?DBField
+    {
+        $invoice = $this->Invoice();
+        $date = $invoice->exists() ? (string) $invoice->Issued : (string) $this->OriginalInvoiceDate;
+
+        return $date !== '' ? DBField::create_field('Date', date('Y-m-d', strtotime($date))) : null;
     }
 
     protected function withExactVat(array $vatLines, float $total): array

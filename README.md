@@ -53,7 +53,9 @@ Silverstripe's `.htaccess`. On nginx close it yourself, as in Silverstripe's doc
 `SS_PROTECTED_ASSETS_PATH`. As an extra, each file is in a folder with a random name.
 
 **Privacy:** the page and the PDF have the name, address and email address of the customer. Deleting a customer or an order
-leaves them, because invoices have to be kept (in the Netherlands 7 years). The module doesn't delete them after that time.
+leaves them, because invoices have to be kept: in the Netherlands 7 years (article 52(4) AWR), and 10 years for supplies under
+the OSS or IOSS schemes and for real estate. Other countries differ (Germany 8, Belgium 7 or 10, the UK 6). The module doesn't
+delete them after that time.
 `$invoice->delete()` in your own code also deletes the page and the file.
 
 In your own code use `$invoice->PdfData()` for the file, with `$invoice->PdfFileName()`.
@@ -77,6 +79,25 @@ you can run that each night.
    [Orders that were invoiced twice](#orders-that-were-invoiced-twice).
 4. If you have your own copy of `Invoice.ss` or `CreditMemo.ss`: it keeps working, and keeps saying "Paid" on every invoice until
    you change it as below. It has no [VAT table](#vat-per-rate) until you add it.
+
+### After the update to 1.4
+
+Version 1.4 makes Dutch invoices legally correct, through [country rules](#country-rules) that other countries can use too.
+Documents that were issued already don't change.
+
+1. Run `dev/build`.
+2. Set the shop's country: **Store profile → Country** (`silvershop-suite/store-profile`), or **Settings → Shop → Invoicing →
+   Country**. Without a country nothing changes: the module works as before.
+3. In the Netherlands and the rest of the EU, fill in the **legal name**, the **address** and the **VAT number** of the shop, and in
+   the Netherlands the **KVK number**. Until then an invoice that issues itself at a payment stays a **draft**: the payment is
+   fine, and **Reports → Invoices to check** says what is missing. See [Checks before issuing](#checks-before-issuing).
+4. Look at your tax classes under **Settings → Shop → Tax**: each has a **kind of VAT** now (standard, zero rate, exempt with the
+   reason, margin scheme). See [VAT categories](#vat-categories).
+5. **Shipping costs get VAT now** in an EU country: they follow the goods, split over their rates. Before, they had no VAT
+   unless `silvershop-suite/vat-compliance` gave them one rate. That was wrong for every Dutch shop, so it is a correction: tell
+   your bookkeeper. See [Shipping costs](#shipping-costs-and-other-costs).
+6. Your own copy of `Invoice.ss`, `CreditMemo.ss` or `Includes/DocumentStyle.ss` keeps working, without the new parts. See
+   [Your own templates](#your-own-templates).
 
 ## Paid or not
 
@@ -138,9 +159,12 @@ Later payments are counted on it: the document doesn't change, its status in the
 If you invoice in parts (`InvoiceService::invoiceForItems()`, or lower quantities on a draft), shipping costs are on the invoice
 with the last products. A discount is divided over the invoices.
 
-An invoice for the whole order at the first payment means that the VAT on all of it belongs in the tax return of that period. A
-shop that takes large deposits for something it delivers much later may want an invoice for each part. This module doesn't make
-those: ask your bookkeeper, and turn the automatic invoice off if needed.
+When VAT is due is in the law, not on the invoice alone. In the Netherlands (article 13 Wet OB) VAT is due when the invoice is
+issued or should have been, and at the latest when (part of) the payment is received; for consumers, who need no invoice, when
+the goods are delivered or paid. So an invoice for the whole order at the first payment only moves the VAT for **business
+customers**: for them the VAT on the whole order is due in that period, also on the part that isn't paid yet. For consumers the
+invoice date changes nothing. A shop that takes large deposits from businesses for something it delivers much later may want an
+invoice for each part. This module doesn't make those: ask your bookkeeper, and turn the automatic invoice off if needed.
 
 ## Credit memos
 
@@ -154,7 +178,7 @@ A credit memo is for one invoice. Its lines, its VAT and its total are always th
 | A part is refunded, and the order has several invoices | A **draft**, for the newest invoice first. |
 | More is refunded than was invoiced | Not more than the invoice. |
 | The customer approved more than the shop collected | A **draft** for the rest. Nobody got money back, so it says "Credited". |
-| Refund of an order without an invoice in this module | As above, with the lines of the order. |
+| Refund of an order without an invoice in this module | As above, with the lines of the order. A **draft** until staff fill in the number and date of the original invoice (since 1.4, see [Credit memos for invoices made elsewhere](#credit-memos-for-invoices-made-elsewhere)). |
 
 A payment provider only says how much was returned, not for which products. To have the **products** on the credit memo, open the
 invoice and press **Credit a part**. That gives a draft with everything on the invoice: lower the quantities, and delete what the
@@ -195,14 +219,15 @@ VAT ([2006/112/EC, article 226](https://eur-lex.europa.eu/eli/dir/2006/112/oj), 
 | Prices with VAT | Each rate with what its lines have, without the VAT that is in it. |
 | Prices without VAT (a tax modifier adds it) | Each rate with what its lines have, and its part of the VAT. |
 | One tax on top of everything (core's FlatTax without tax classes) | That rate, for the products and the costs that come before the tax. |
-| Shipping costs | In the row of their rate (`silvershop-suite/vat-compliance`, shipping tax class). Without a rate: "No VAT". |
+| Shipping costs | Since 1.4 by the country rules: divided over the rates of the goods (EU), the highest rate, one fixed rate, or none (no country). See [Shipping costs](#shipping-costs-and-other-costs). |
 | A discount | Divided over the products in proportion to their price, as core's FlatTax does. |
 | A part of an order, a credit memo for products or for an amount | Its own table, from its own lines. |
 | Reverse charge (`silvershop-suite/vat-compliance`) | Each rate with its amount without VAT, "VAT reverse-charged" (the text of vat-compliance) and no VAT. |
-| Nothing with a rate, and no reverse charge | No table. |
+| Zero rate, exempt, intra-Community supply, export, outside the scope | A row per category, with its text (since 1.4). See [VAT categories](#vat-categories). |
+| Margin scheme, small business scheme | No VAT at all: below the table, the text with the amount. |
+| Nothing with a rate, no category and no reverse charge | No table. |
 
-Amounts without a rate are "No VAT". If they are exempt, give that row the reason in your own lang file, for example
-`SilverShop\Invoicing\VatTable.NONE: 'Exempt from VAT (article 132 of Directive 2006/112/EC)'`.
+Amounts without a rate and without a category (a product without a tax class, costs that aren't shipping) are "No VAT".
 
 **Rounding.** The VAT of a rate is rounded once, on everything of that rate on the document, and the amount without VAT is what is
 left. With prices without VAT the VAT of the tax modifier is divided over the rates instead, and the cents that are left go to the
@@ -225,8 +250,161 @@ The VAT is in the table then, so the `<% loop $TaxLines %>` with "Includes" can 
 without a table: `<% if not $VatTable %>`). A copy of `Includes/DocumentStyle.ss` needs the rules for `vat-table` from the
 module's file. For no table at all, put an empty `Includes/VatTable.ss` in your theme.
 
-In your own code: `$document->VatTable()` (`Rows` with `Rate`, `Note`, `Net` and `Vat`, and `Net`, `Vat`, `IsReverseCharge`), or
-`DocumentVat::table($lines)`.
+In your own code: `$document->VatTable()` (`Rows` with `Rate`, `Note`, `Net`, `Vat` and since 1.4 `Category`; `Net`, `Vat`,
+`IsReverseCharge`, and since 1.4 `HasRows` and `Notes` with `Text` and `Amount`), or `DocumentVat::table($lines)`. Since 1.4 the
+keys of `DocumentVat::table()` are the rate (`0.2100`) for taxed lines and lines without a category, and `category:rate`
+(`K:0.2100`) for the others.
+
+## Country rules
+
+What differs between countries is data, in `_config/profiles.yml` (`SilverShop\Invoicing\CountryProfile`). The shop's country
+picks the profile: its own if there is one (now `NL`), else `eu` for a member state, else `generic`, which is how the module worked
+before 1.4. A profile builds on `eu` and `generic`.
+
+| Setting | What | NL | EU | generic |
+| --- | --- | --- | --- | --- |
+| `ancillary_vat` | VAT on shipping and other costs: `follow_goods`, `highest`, `fixed`, `none` | follow_goods | follow_goods | none |
+| `ancillary_modifiers` | Which costs (`OrderModifier` classes) | shipping | shipping | shipping |
+| `unit_price_display` | `net_for_business`, `net`, `gross`, `both` | net_for_business | net_for_business | gross |
+| `issue_on` | When an invoice is made by itself: `payment`, `dispatch`, `manual` | payment | payment | payment |
+| `required_seller_fields` | `LegalName`, `Address`, `VatNumber`, `RegistrationNumber` | all four | first three | none |
+| `required_buyer_fields` | For a business: `Address` | Address | Address | none |
+| `registration_label` | The name of the registration number | KVK | | (Reg.) |
+| `invoice_deadline` | For "Shipped, not yet invoiced": `next_month_15`, `days_<n>` | next_month_15 | | |
+| `small_business` | The small business scheme (also in the CMS) | off | off | off |
+| `category_texts` | Category => lang key, for a text of the country | | | |
+| `vat_return_boxes` | The boxes of the VAT return, for `silvershop-suite/vat-compliance` | 1a 1b 1c 1e 3a 3b | | |
+
+Change one in your own YAML, or add a country:
+
+```yaml
+SilverShop\Invoicing\CountryProfile:
+  profiles:
+    NL:
+      unit_price_display: net
+      ancillary_modifiers:
+        'App\Model\PaymentSurchargeModifier': true
+    BE:
+      extends: eu
+      registration_label: 'KBO'
+```
+
+Lists are maps of `name: true`, so you turn one off with `name: false`.
+
+## VAT categories
+
+Each line has a VAT category since 1.4, with the codes of the European standard for e-invoices (EN 16931, UNCL5305): `S` taxed,
+`Z` zero rate, `E` exempt, `AE` reverse charge, `K` intra-Community supply, `G` export, `O` outside the scope, and `F` the margin
+scheme for second-hand goods. Each has the text an invoice needs (article 226(11), (11a) and (14) of Directive 2006/112/EC; article
+35a Wet OB), in six languages, under `SilverShop\Invoicing\VatCategory` in the lang files.
+
+The tax class says which (Settings → Shop → Tax): **standard** (a rate; 0% is the zero rate in the EU), **zero rate**, **exempt** (with the
+reason that the document prints, and optionally its VATEX code), or **margin scheme** (the document shows no VAT for it, and says
+"Margin scheme: second-hand goods"). `silvershop-suite/vat-compliance` decides intra-Community supplies, reverse charge and exports.
+
+**Small business scheme** (KOR in the Netherlands): Settings → Shop → Invoicing → Small business scheme. Documents then show no VAT
+and say why. Set the rate of your tax classes to 0% too, so the checkout charges none: the checks before issuing warn while one
+has a rate.
+
+A line records its category, exemption code and text, tax country and unit price without VAT when the document is made. A line
+from before 1.4 has none of these and is read as before.
+
+**Your own rule**: the VAT of a product line comes from a `SilverShop\Invoicing\Tax\TaxDecider`, replaceable through Injector.
+It returns a `TaxDecision` (rate, category, exemption code and text, tax country, whether it is a service).
+
+## Shipping costs and other costs
+
+Shipping costs take the VAT of the goods they come with. With goods at several rates they are divided in proportion to the goods'
+amounts without VAT (Belastingdienst, "combinatie van goederen en diensten"). That happens in `DocumentVat`, so the table, the VAT
+summary and the reports agree. A credit memo gives each part back with the VAT it had on the invoice.
+
+| `ancillary_vat` | Shipping costs |
+| --- | --- |
+| `follow_goods` | Divided over the rates of the goods (not over services, such as a download) |
+| `highest` | The highest rate of the goods |
+| `fixed` | The shipping tax class of `silvershop-suite/vat-compliance`, or `ancillary_fixed_rate` |
+| `none` | No VAT (with a shipping tax class of vat-compliance: that one, as before) |
+
+With prices without VAT the document can only show the VAT that was charged. If your tax modifier charged none on shipping, the
+shipping keeps no VAT on the document, and the checks before issuing warn.
+
+## Unit price without VAT
+
+An invoice needs the unit price without VAT (article 226(8)). Each line records it, with four decimals. `unit_price_display` says
+who sees it: `net_for_business` (the Dutch default) shows it to a business (a customer with a VAT number or a company name) and
+the price with VAT to a consumer; `net`, `gross` and `both` are for everybody. The amount column then says "Amount incl. VAT".
+
+## Checks before issuing
+
+Before a document is issued, `SilverShop\Invoicing\Check\DocumentValidator` checks it (replaceable through Injector; an extension
+can add its own with `updateDocumentCheck`). The default checks what the country profile asks:
+
+- the legal name, address, VAT number and registration number of the shop; the VAT number in the format of its country when
+  `silvershop-suite/vat-compliance` is installed;
+- for a business customer, its address;
+- for an intra-Community supply or reverse charge, the customer's VAT number;
+- for a credit memo of an order that has no invoice here, the number and date of the original invoice.
+
+| Issued | When a check fails |
+| --- | --- |
+| By hand (Issue invoice) | It stays a draft, with the message. |
+| By itself, at a payment, refund or dispatch | It stays a draft, the log says why, and **Reports → Invoices to check** lists it. The payment is never stopped. |
+
+Warnings (the small business scheme with a rate, VAT that doesn't fit the rates) don't stop anything: they are on the draft in the
+CMS.
+
+The invoice prints the **legal name** first, and the shop name as "trading as" when it is another name. The registration number
+has its country's name ("KVK 12345678").
+
+## Date of supply, and when an invoice is made
+
+An invoice records the **date of supply**: when the order was sent (core's `Dispatched`, recorded when the status becomes Sent),
+else when it was paid. It is printed only when it isn't the date of the invoice (article 226(7)). Staff can fill it in on a draft.
+
+`issue_on` says when an invoice is made by itself: `payment` (as before), `dispatch` (when the order is sent; an order with nothing
+to send at the payment), or `manual`. The setting **Automatically create and issue an invoice** stays the switch for all of it.
+Shop staff can choose at payment or at dispatch under **Settings → Shop → Invoicing → When the invoice is made**; that wins over the
+profile, and empty follows it.
+**Reports → Shipped, not yet invoiced** lists the orders that are sent and not fully invoiced, with the last day for the invoice
+(Netherlands: the 15th of the month after the supply).
+
+## Credit memos for invoices made elsewhere
+
+A credit memo has to name the invoice it corrects (article 219). For an order without an invoice in this module (invoiced elsewhere,
+or before the shop had it), a refund makes a draft with the fields **Number of the original invoice** and **Date of the original
+invoice**; fill them in and issue it. In code: `CreditMemoService::creditMemoForOrder($order, $payment, $reason, $number, $date)`.
+A credit memo prints the number and the date of its invoice, the customer's VAT number and the texts of the VAT categories.
+
+## Your own templates
+
+A copy of `Invoice.ss` or `CreditMemo.ss` from before 1.4 keeps working. For the new parts:
+
+```ss
+<%-- Header: the legal name, the trade name, the registration number with its label --%>
+<div class="brand">$SiteConfig.InvoiceSellerNameOrDefault</div>
+<% if $SiteConfig.InvoiceTradingName %><%t SilverShop\Invoicing\Document.TRADING_AS "trading as {name}" name=$SiteConfig.InvoiceTradingName %><% end_if %>
+<% if $SiteConfig.InvoiceRegistrationNumberOrDefault %>$SiteConfig.InvoiceRegistrationLabel $SiteConfig.InvoiceRegistrationNumberOrDefault<% end_if %>
+
+<%-- Invoice: the date of supply --%>
+<% if $ShowSupplyDate %>$SupplyDateLabel $SupplyDate.Nice<% end_if %>
+
+<%-- The customer's VAT number (also on a credit memo) --%>
+<% if $BuyerVat %><%t SilverShop\Invoicing\Document.VAT "VAT" %> $BuyerVat<% end_if %>
+
+<%-- Credit memo: the invoice it corrects, with its date --%>
+<% if $OriginalNumber %>$OriginalNumber<% if $OriginalDate %> &middot; $OriginalDate.Nice<% end_if %><% end_if %>
+
+<%-- The note for intra-Community supply and reverse charge: only when the VAT table doesn't already say it --%>
+<% if $ReverseCharge && not $VatTable.ShowsReverseCharge %>$ReverseChargeNote<% end_if %>
+
+<%-- Lines: the unit price without VAT, and the margin scheme --%>
+<% if $UnitPriceColumns == 'gross' %>$UnitAmount.Nice<% else %>$UnitNetAmount.Nice<% end_if %>   (inside the loop: $Up.UnitPriceColumns)
+<% if $VatNote %>$VatNote<% end_if %>
+```
+
+`<% include SilverShop\Invoicing\Includes\VatTable %>` gives the rows per category and the texts without VAT. A copy of
+`Includes/VatTable.ss` needs `<% if $HasRows %>` around the table and the `$Notes` loop; a copy of `Includes/DocumentStyle.ss` the
+rules for `brand__trading`, `vat-table--texts` and `vat-note`.
 
 ## Who can open a document
 
@@ -271,7 +449,13 @@ A copy of `Includes/DocumentStyle.ss` needs the rules for `lines--detailed` and 
   problem with it is in the log and never stops the payment.
 - **`PaymentCreditMemoExtension`** — the same for a refund.
 - **`OrderInvoiceExtension`** — the **Invoices** and **Credit memos** tabs on the order, with what they add up to.
-- **`InvoicesToCheckReport`** — orders with too much or too little invoiced.
+- **`InvoicesToCheckReport`** — orders with too much or too little invoiced, and documents that the checks kept a draft.
+- **`ShippedNotInvoicedReport`** — orders that are sent and not fully invoiced, with the last day for the invoice.
+- **`CountryProfile`** — the rules per country (`_config/profiles.yml`).
+- **`Tax\TaxDecider`** / **`Tax\ProductTaxClassDecider`** / **`Tax\TaxDecision`** — the VAT of each line.
+- **`Tax\AncillaryCosts`** — the VAT of shipping and other costs.
+- **`Check\DocumentValidator`** / **`Check\ProfileDocumentValidator`** — the checks before issuing.
+- **`OrderSupplyExtension`** — records the dispatch date, and issues the invoice at dispatch with `issue_on: dispatch`.
 - **`InvoiceAdmin`** (`/admin/invoices`) — global, filterable, Order/Customer columns, CSV export, no import.
 
 ## Ledger integration

@@ -380,25 +380,43 @@ class CreditedAmountTest extends SapphireTest
     }
 
     /**
-     * For example one from before the shop had this module.
+     * For example one from before the shop had this module. A credit memo has to name the invoice it corrects (article 219 of
+     * Directive 2006/112/EC), which this module doesn't know: the memo waits as a draft until staff fill in its number and date.
      */
     public function testOrderWithoutAnInvoice(): void
     {
         $this->shop(['InvoiceAutoOnCapture' => false]);
         $order = $this->mugs();
         $this->refund($this->purchase($order, 50));
+        $this->assertSame([], $this->memos($order));
+        [$draft] = $this->memos($order, 'Draft');
+        $this->assertStringContainsString('Fill in the number and the date of the invoice', (string) $draft->IssueProblem);
+        $this->issueWithOriginal($draft);
         $this->assertSame([['Mug' => [5.0, '50.00'], 'VAT 21%' => '8.68', '=' => '50.00']], $this->linesOf($this->memos($order)));
+        $this->assertStringContainsString('OLD-2025-0042 &middot; ', $this->memos($order)[0]->DocumentPage());
 
         $order = $this->mugs();
         $payment = $this->purchase($order, 50);
         $this->refund($payment, 20);
         $this->refund($payment);
+        foreach ($this->memos($order, 'Draft') as $draft) {
+            $this->issueWithOriginal($draft);
+        }
         $part = 'Partial refund of order ORDER-' . $order->ID;
         $this->assertSame([
             [$part => [1.0, '20.00'], 'VAT 21%' => '3.47', '=' => '20.00'],
             [$part => [1.0, '30.00'], 'VAT 21%' => '5.21', '=' => '30.00'],
         ], $this->linesOf($this->memos($order)));
         $this->assertEmpty($this->memos($order)[0]->InvoiceID);
+    }
+
+    /**
+     * Staff fill in the invoice that was made elsewhere, and issue the memo.
+     */
+    private function issueWithOriginal(ShopCreditMemo $draft): void
+    {
+        $this->reload($draft)->doIssue(['OriginalInvoiceNumber' => 'OLD-2025-0042', 'OriginalInvoiceDate' => '2025-11-03']);
+        $this->assertTrue($this->reload($draft)->isIssued());
     }
 
     /**

@@ -1,0 +1,84 @@
+---
+Name: silvershop-invoicing-profiles
+---
+# The rules for documents per country, see SilverShop\Invoicing\CountryProfile. A country without a block of its own uses
+# "eu" when it is a member state of the EU, and "generic" otherwise. Change a setting, or add a country, in your own YAML.
+SilverShop\Invoicing\CountryProfile:
+  profiles:
+    # How the module worked before version 1.4. For every country that has no profile and is not in the EU.
+    generic:
+      # VAT on shipping and other costs: follow_goods (split over the rates of the goods, in proportion to their amounts
+      # without VAT), highest (the highest rate of the goods), fixed (the shipping tax class of silvershop-suite/vat-compliance,
+      # or ancillary_fixed_rate), or none (no VAT). With "none" and a shipping tax class, it is "fixed".
+      ancillary_vat: none
+      ancillary_fixed_rate: 0
+      # The costs this counts for: OrderModifier classes, subclasses included. Add a payment surcharge or gift wrap here.
+      ancillary_modifiers:
+        'SilverShop\Model\Modifiers\Shipping\Base': true
+        'SilverShop\Shipping\ShippingFrameworkModifier': true
+      # The unit price on a document: net_for_business (without VAT for a business, with VAT for a consumer), net, gross or
+      # both. A business is a customer with a VAT number or a company name.
+      unit_price_display: gross
+      # When an invoice is made by itself: payment (when a payment is captured), dispatch (when the order is sent; an order
+      # with nothing to send at payment), or manual.
+      issue_on: payment
+      # What a document needs before it is issued. Seller: LegalName, Address, VatNumber, RegistrationNumber. Buyer, for a
+      # business: Address.
+      required_seller_fields: {}
+      required_buyer_fields: {}
+      # The label of the registration number of the shop on a document (KVK, KBO, HRB). Empty: "Reg.".
+      registration_label: ''
+      # The last day for an invoice after the supply, for the report "Shipped, not yet invoiced": next_month_15, days_<n>, or
+      # empty for none.
+      invoice_deadline: ''
+      # Small business scheme: documents show no VAT and say why. Also a setting in the CMS.
+      small_business: false
+      small_business_text: 'SilverShop\Invoicing\VatCategory.SMALL_BUSINESS'
+      # Category code => lang key, for a text of this country.
+      category_texts: {}
+      # The VAT return: box => which rows go there. A row matches a box with its category and, when the box lists them, its
+      # rate. The first box with rates that match wins, then the first without rates. Used by silvershop-suite/vat-compliance.
+      vat_return_boxes: {}
+
+    # The EU (Directive 2006/112/EC). For member states without a profile of their own.
+    eu:
+      extends: generic
+      # Costs that come with a supply share its VAT (article 78). The split for goods at several rates is the Dutch and German
+      # one.
+      ancillary_vat: follow_goods
+      # Article 226(8): the unit price without VAT.
+      unit_price_display: net_for_business
+      # Article 226(3) and (5): full name and address, and the VAT number.
+      required_seller_fields:
+        LegalName: true
+        Address: true
+        VatNumber: true
+      required_buyer_fields:
+        Address: true
+
+    NL:
+      extends: eu
+      # Belastingdienst, factuureisen: the KVK number.
+      registration_label: 'KVK'
+      required_seller_fields:
+        RegistrationNumber: true
+      # Article 34g Wet OB: by the 15th of the month after the supply.
+      invoice_deadline: next_month_15
+      small_business_text: 'SilverShop\Invoicing\VatCategory.SMALL_BUSINESS_NL'
+      # Aangifte omzetbelasting (Toelichting 2026). Exempt supplies are not in the return. The VAT on the margin of
+      # margin goods goes in 1a, worked out by the bookkeeper.
+      vat_return_boxes:
+        '1a':
+          categories: { S: true }
+          rates: { '0.21': true }
+        '1b':
+          categories: { S: true }
+          rates: { '0.09': true, '0.06': true }
+        '1c':
+          categories: { S: true }
+        '1e':
+          categories: { Z: true, O: true }
+        '3a':
+          categories: { G: true }
+        '3b':
+          categories: { K: true, AE: true }

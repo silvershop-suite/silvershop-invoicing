@@ -7,6 +7,7 @@ SilverShop\Model\Order:
   extensions:
     - SilverShop\Invoicing\OrderInvoiceExtension
     - SilverShop\Invoicing\OrderNumberingExtension
+    - SilverShop\Invoicing\OrderSupplyExtension
   # Optional per-year, gap-free order references (ORD-2026-00001). Off by default; enable in project config.
   order_numbering_enabled: false
   order_number_prefix: 'ORD-'
@@ -33,6 +34,15 @@ SilverStripe\SiteConfig\SiteConfig:
 SilverStripe\Forms\GridField\GridFieldDetailForm_ItemRequest:
   extensions:
     - SilverShop\Invoicing\DocumentCommentsFormExtension
+
+SilverStripe\Core\Injector\Injector:
+  # The VAT of a product line: its tax class. silvershop-suite/vat-compliance replaces it for intra-Community supplies,
+  # reverse charge and exports; a shop can too.
+  SilverShop\Invoicing\Tax\TaxDecider:
+    class: SilverShop\Invoicing\Tax\ProductTaxClassDecider
+  # The checks before a document is issued, from the country profile.
+  SilverShop\Invoicing\Check\DocumentValidator:
+    class: SilverShop\Invoicing\Check\ProfileDocumentValidator
 
 ---
 Name: silvershop-invoicing-ledger

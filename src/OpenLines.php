@@ -2,6 +2,8 @@
 
 namespace SilverShop\Invoicing;
 
+use SilverShop\Invoicing\Tax\DocumentTax;
+use SilverShop\Invoicing\Tax\VatCategory;
 use SilverShop\Model\Modifiers\OrderModifier;
 use SilverShop\Model\Order;
 use SilverShop\Model\OrderItem;
@@ -82,10 +84,11 @@ class OpenLines
                 continue;
             }
             $now = isset($quantities[$item->ID]) ? min($quantity, (float) $quantities[$item->ID]) : $quantity;
-            $line = self::withHook(DocumentLineSnapshotter::itemLine($item, $lineClass, round($now, 4)), $item, $order);
+            // The VAT of the product: its tax class by default, see Tax\TaxDecider.
+            $decision = DocumentTax::decide($item, $order);
+            $line = self::withHook(DocumentLineSnapshotter::itemLine($item, $lineClass, round($now, 4), $decision), $item, $order);
             $amount = Amount::round($totals[$item->ID] - ($taken[$key]['amount'] ?? 0.0));
-            $buyable = $item->hasMethod('Buyable') ? $item->Buyable() : null;
-            $rate = $buyable && $buyable->hasMethod('getTaxRate') ? $buyable->getTaxRate() : null;
+            $rate = $decision->rate;
             $open[$key] = new OpenLine(
                 OpenLine::PRODUCT,
                 $line,
@@ -101,7 +104,7 @@ class OpenLines
             if (!DocumentLineSnapshotter::isOnDocument($modifier) || (isset($taken[$key]) && Amount::cents($amount) === 0)) {
                 continue;
             }
-            $line = DocumentLineSnapshotter::modifierLine($modifier, $lineClass);
+            $line = DocumentLineSnapshotter::modifierLine($modifier, $lineClass, $order);
             $line->Amount = $amount;
             self::withHook($line, $modifier, $order);
             $role = self::role($modifier, (float) DocumentLineSnapshotter::signedAmount($modifier));
@@ -124,7 +127,13 @@ class OpenLines
         $credited = self::creditedLines($invoice);
         $order = $invoice->Order();
         $open = [];
-        foreach ($invoice->Lines()->exclude('Kind', 'Tax')->sort(['Sort' => 'ASC', 'ID' => 'ASC']) as $line) {
+        $invoiceLines = $invoice->Lines()->exclude('Kind', 'Tax')->sort(['Sort' => 'ASC', 'ID' => 'ASC'])->toArray();
+        foreach ($invoiceLines as $line) {
+            if ($line->Kind === 'Modifier' && $line->FollowsGoods && (float) $line->Amount > 0) {
+                // Each part with the VAT it had on the invoice.
+                $open += self::partsToCredit($line, $invoiceLines, $credited, $order);
+                continue;
+            }
             $quantity = $line->exactQuantity();
             $amount = (float) $line->Amount;
             foreach ($credited as $memoLine) {
@@ -164,6 +173,58 @@ class OpenLines
         $isWhole = Amount::cents($left) === Amount::cents($invoice->Total);
 
         return new self($open, $left, $isWhole, ShopCreditMemoLine::class);
+    }
+
+    /**
+     * The parts of costs that followed the goods on an invoice, each with its VAT, minus what credit memos credited of them.
+     *
+     * @param list<ShopInvoiceLine> $invoiceLines
+     * @param list<ShopCreditMemoLine> $credited
+     * @return array<string, OpenLine>
+     */
+    private static function partsToCredit(ShopInvoiceLine $line, array $invoiceLines, array $credited, Order $order): array
+    {
+        $parts = DocumentVat::partsOfFollowing($invoiceLines, $line);
+        $groups = DocumentVat::describe($invoiceLines);
+        $source = $line->OrderModifier();
+        $source = $source->exists() ? $source : null;
+        $open = [];
+        foreach ($parts as $group => $part) {
+            $amount = $part;
+            foreach ($credited as $memoLine) {
+                if ($memoLine->credits($line) && in_array((string) $memoLine->InvoiceLinePart, [$group, ''], true)) {
+                    // A memo line without a part credited the whole line: in proportion.
+                    $amount -= $memoLine->InvoiceLinePart === '' ? (float) $memoLine->Amount * $part / (float) $line->Amount
+                        : (float) $memoLine->Amount;
+                }
+            }
+            $amount = Amount::round($amount);
+            if (Amount::cents($amount) === 0) {
+                continue;
+            }
+            [$category, $rate] = DocumentVat::parseKey($group);
+            $copy = ShopCreditMemoLine::create();
+            if ($source) {
+                self::withHook($copy, $source, $order);
+            }
+            $copy->copyFrom($line);
+            $copy->FollowsGoods = false;
+            $copy->TaxRate = $rate;
+            $copy->TaxCategory = $category ?? ($rate > 0 ? VatCategory::STANDARD : null);
+            $copy->ExemptionCode = $groups[$group]['code'] ?? null;
+            $copy->ExemptionText = $groups[$group]['text'] ?? null;
+            $copy->InvoiceLinePart = $group;
+            if (count($parts) > 1) {
+                $label = $category === null ? ($rate > 0 ? DocumentVat::label($rate) : _t('SilverShop\\Invoicing\\Tax.NONE', 'no VAT'))
+                    : VatCategory::text($category);
+                $copy->Title = $line->Title . ' (' . $label . ')';
+            }
+            $copy->Amount = $amount;
+            $key = 'line-' . $line->ID . '|' . $group;
+            $open[$key] = new OpenLine(OpenLine::COSTS, $copy, 1.0, $amount, $source, $rate);
+        }
+
+        return $open;
     }
 
     /**
@@ -282,7 +343,13 @@ class OpenLines
             $lines[] = $difference;
         }
 
-        return $withVat ? [...$lines, ...DocumentLineSnapshotter::taxLines($lines, $this->lineClass)] : $lines;
+        // With VAT categories each line says whether it has VAT, also on an order with reverse charge.
+        $withVat = $withVat || DocumentVat::hasReversedCategory($lines);
+        if ($withVat) {
+            array_push($lines, ...DocumentLineSnapshotter::taxLines($lines, $this->lineClass));
+        }
+
+        return $lines;
     }
 
     /**
@@ -366,6 +433,8 @@ class OpenLines
         $hasRates = (bool) array_filter($products, static fn (OpenLine $open): bool => (float) $open->rate > 0);
         $isReverse = DocumentVat::isReverseCharge($vat->source);
         $own = $vat->source ? (float) $vat->source->getField('Rate') : 0.0;
+        // With VAT categories reverse charge takes the VAT out of their lines only.
+        $onlyReversed = $isReverse && DocumentVat::hasReversedCategory(array_map(static fn (OpenLine $open) => $open->line, $this->lines));
 
         $here = 0.0;
         $total = 0.0;
@@ -374,6 +443,9 @@ class OpenLines
                 continue;
             }
             $isProduct = $open->role === OpenLine::PRODUCT;
+            if ($onlyReversed && !in_array((string) $open->line->TaxCategory, VatCategory::REVERSED, true)) {
+                continue;
+            }
             if ($hasRates) {
                 $rate = $open->rate ?? ($isReverse ? 0.0 : $own);
                 $weight = $isReverse ? $rate / (1 + $rate) : $rate;

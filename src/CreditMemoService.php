@@ -52,15 +52,25 @@ class CreditMemoService
     /**
      * Credits what is left of all invoices of the order, or a part of it for a payment. Returns the first credit memo. When
      * everything is credited already, that is the last one there is.
+     *
+     * For an order without an invoice in this module (invoiced elsewhere, or before the shop had it), give the number and date
+     * of the original invoice: a credit memo has to refer to it. Without them that memo stays a draft, for staff to fill in.
      */
-    public static function creditMemoForOrder(Order $order, ?Payment $payment = null, ?string $reason = null): ShopCreditMemo
-    {
+    public static function creditMemoForOrder(
+        Order $order,
+        ?Payment $payment = null,
+        ?string $reason = null,
+        ?string $originalInvoiceNumber = null,
+        ?string $originalInvoiceDate = null
+    ): ShopCreditMemo {
         $made = [];
-        $memo = OrderLock::run($order->ID, static function () use ($order, $payment, $reason, &$made): ShopCreditMemo {
+        $original = array_filter(['OriginalInvoiceNumber' => $originalInvoiceNumber, 'OriginalInvoiceDate' => $originalInvoiceDate]);
+        $memo = OrderLock::run($order->ID, static function () use ($order, $payment, $reason, $original, &$made): ShopCreditMemo {
             $order = OrderLock::fresh($order);
             $balance = new OrderBalance($order);
             $all = $balance->invoices() ? $balance->invoiced() : $balance->total();
-            $made = self::credit($order, $payment ? min($all, Amount::round($payment->getAmount())) : $all, $payment, $reason);
+            $amount = $payment ? min($all, Amount::round($payment->getAmount())) : $all;
+            $made = self::credit($order, $amount, $payment, $reason, $original);
 
             return $made[0] ?? ShopCreditMemo::get()->filter('OrderID', $order->ID)->sort('ID', 'DESC')->first();
         });
@@ -212,11 +222,14 @@ class CreditMemoService
     /**
      * @return list<ShopCreditMemo>
      */
-    private static function credit(Order $order, float $amount, ?Payment $payment, ?string $reason = null): array
+    /**
+     * @param array<string, string> $original the number and date of an invoice made outside this module
+     */
+    private static function credit(Order $order, float $amount, ?Payment $payment, ?string $reason = null, array $original = []): array
     {
         $balance = new OrderBalance($order);
         if (!$balance->invoices()) {
-            return self::creditWithoutInvoice($order, $amount, $payment, $reason);
+            return self::creditWithoutInvoice($order, $amount, $payment, $reason, $original);
         }
         $prepared = $payment ? self::issuePrepared($order, $amount, $payment) : null;
         if ($prepared) {
@@ -262,10 +275,19 @@ class CreditMemoService
     }
 
     /**
+     * For an order without an invoice in this module. The memo has to name the invoice it corrects (article 219 of Directive
+     * 2006/112/EC): without its number and date it stays a draft, which says so in the CMS.
+     *
+     * @param array<string, string> $original OriginalInvoiceNumber, OriginalInvoiceDate
      * @return list<ShopCreditMemo>
      */
-    private static function creditWithoutInvoice(Order $order, float $amount, ?Payment $payment, ?string $reason): array
-    {
+    private static function creditWithoutInvoice(
+        Order $order,
+        float $amount,
+        ?Payment $payment,
+        ?string $reason,
+        array $original = []
+    ): array {
         $memos = ShopCreditMemo::get()->filter('OrderID', $order->ID)->toArray();
         $total = (new OrderBalance($order))->total();
         $left = self::leftWithoutInvoice($order);
@@ -295,7 +317,7 @@ class CreditMemoService
             'Locale' => $locale,
             'Reason' => $reason,
             'ToCredit' => $isCertain ? 0.0 : $amount,
-        ], $lines, $order, $payment, $isCertain)];
+        ] + $original, $lines, $order, $payment, $isCertain)];
     }
 
     /**
@@ -381,6 +403,8 @@ class CreditMemoService
             'Locale' => $invoice->Locale,
             'Reason' => $reason,
             'ToCredit' => $toCredit,
+            // As its invoice, also when the shop's setting changed since.
+            'SmallBusiness' => (bool) $invoice->getField('SmallBusiness'),
         ], $lines, $invoice->Order(), $payment, $issue);
     }
 
@@ -393,8 +417,16 @@ class CreditMemoService
             if (Amount::cents($draft->Total) !== Amount::cents($amount)) {
                 continue;
             }
+            $draft->PaymentID = $payment->ID;
+            if (!$draft->checkBeforeIssue()->isOk()) {
+                // It is for this refund, but not right yet: it waits for staff, and no second memo is made.
+                $draft->skipLineSnapshot = true;
+                $draft->write();
+                $draft->holdIfNotRight();
+
+                return $draft;
+            }
             try {
-                $draft->PaymentID = $payment->ID;
                 $draft->finalise();
 
                 return $draft;

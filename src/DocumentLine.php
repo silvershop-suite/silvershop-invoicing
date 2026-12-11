@@ -2,6 +2,8 @@
 
 namespace SilverShop\Invoicing;
 
+use SilverShop\Invoicing\Tax\VatCategory;
+use SilverShop\ORM\FieldType\ShopCurrency;
 use SilverStripe\Core\Validation\ValidationResult;
 use SilverStripe\Forms\FieldList;
 use SilverStripe\Forms\NumericField;
@@ -53,6 +55,25 @@ trait DocumentLine
     public function getNiceAmount(): DBHTMLText
     {
         return DBField::create_field('HTMLText', $this->dbObject('Amount')->Nice());
+    }
+
+    /**
+     * The unit price without VAT, for a template. An older line has none: then the unit price as it was.
+     */
+    public function UnitNetAmount(): DBField
+    {
+        $net = (float) $this->getField('UnitNet');
+        $isKnown = $net !== 0.0 || (float) $this->UnitAmount === 0.0;
+
+        return DBField::create_field(ShopCurrency::class, $isKnown ? $net : (float) $this->UnitAmount);
+    }
+
+    /**
+     * What a line has to say about its VAT itself: the margin scheme, which shows no VAT (article 226(14)).
+     */
+    public function VatNote(): string
+    {
+        return (string) $this->getField('TaxCategory') === VatCategory::MARGIN ? VatCategory::text(VatCategory::MARGIN) : '';
     }
 
     public function getNiceQuantity(): string
@@ -157,6 +178,11 @@ trait DocumentLine
         } elseif ($this->openKey() === '' && $this->isChanged('Amount', DataObject::CHANGE_VALUE)) {
             $this->UnitAmount = $this->Amount;
         }
+        if (!$this->isNewLine && $this->isChanged('UnitAmount', DataObject::CHANGE_VALUE)) {
+            $document = $this->Document();
+            $others = $document->exists() ? $document->Lines()->exclude('ID', (int) $this->ID)->toArray() : [];
+            DocumentVat::withUnitNet([...$others, $this], $document->exists() && $document->isReverseCharged());
+        }
 
         if (!$this->isNewLine && $isNewQuantity && $this->QuantityText) {
             $item = $this->OrderItem();
@@ -219,12 +245,13 @@ trait DocumentLine
         $fields = parent::getCMSFields();
         $fields->removeByName([
             'InvoiceID', 'CreditMemoID', 'InvoiceLineID', 'OrderItemID', 'OrderModifierID', 'Sort', 'QuantityText', 'ExactQuantity',
+            'ExemptionCode', 'TaxCountry', 'UnitNet', 'FollowsGoods', 'IsService', 'InvoiceLinePart',
         ]);
 
         // Only a product line's quantity is editable; every other value is a frozen snapshot. A refund of an amount has no
         // product: there the shop says what it was for, and how it is divided over the VAT rates.
         $isAmount = $this->openKey() === '' && ($this->Kind === 'Item' || $this->OrderModifierID);
-        $readonly = ['Kind', 'SKU', 'Details', 'UnitAmount', ...($isAmount ? [] : ['Title', 'Amount'])];
+        $readonly = ['Kind', 'SKU', 'Details', 'UnitAmount', 'TaxCategory', 'ExemptionText', ...($isAmount ? [] : ['Title', 'Amount'])];
         if ($this->Kind !== 'Item' || $isAmount) {
             $readonly[] = 'Quantity';
         }

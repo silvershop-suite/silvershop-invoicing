@@ -19,7 +19,8 @@ class PaymentInvoiceExtension extends Extension
         $payment = $this->getOwner();
 
         // Both must allow it: the developer master switch (ShopInvoice.auto_invoice_on_capture, YAML) and
-        // the merchant setting (SiteConfig → Shop → Invoicing → "Automatically create ... on capture").
+        // the merchant setting (SiteConfig → Shop → Invoicing → "Automatically create ... on capture"). The profile's issue_on
+        // says whether that is at payment, see InvoiceService::issuesAutomaticallyOn().
         if (!ShopInvoice::config()->get('auto_invoice_on_capture')) {
             return;
         }
@@ -28,6 +29,14 @@ class PaymentInvoiceExtension extends Extension
         }
 
         if ($payment->Status === 'Captured' && $payment->OrderID) {
+            try {
+                $order = $payment->Order();
+                if ($order->exists() && !InvoiceService::issuesAutomaticallyOn('payment', $order)) {
+                    return;
+                }
+            } catch (Throwable $e) {
+                // Then as before 1.4: at payment.
+            }
             // Core places the order after the payment is saved. The customer has paid, so a problem here may not stop that.
             try {
                 InvoiceService::invoiceForPayment($payment);

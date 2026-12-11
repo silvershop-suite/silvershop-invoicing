@@ -2,6 +2,7 @@
 
 namespace SilverShop\Invoicing;
 
+use SilverShop\Invoicing\Tax\DocumentTax;
 use SilverShop\Model\Order;
 use SilverStripe\Core\Validation\ValidationException;
 use SilverStripe\Omnipay\Model\Payment;
@@ -55,12 +56,22 @@ class InvoiceService
                     && ($balance->room() <= 0 || Amount::cents($balance->paid() + $expected) <= Amount::cents($balance->invoiced()));
             };
 
+            $isHeld = false;
             foreach (ShopInvoice::get()->filter(['OrderID' => $order->ID, 'Status' => 'Draft'])->sort('ID') as $draft) {
-                if (!$isCovered() && self::issueDraft($draft, $payment)) {
+                if ($isCovered()) {
+                    continue;
+                }
+                if (!$draft->checkBeforeIssue()->isOk()) {
+                    // The checks would stop any invoice now (the details of the shop, the customer's address): this draft
+                    // waits for staff, and no other one is made.
+                    $isHeld = $draft->holdIfNotRight() || $isHeld;
+                    continue;
+                }
+                if (self::issueDraft($draft, $payment)) {
                     $made[] = $draft;
                 }
             }
-            if (!$isCovered()) {
+            if (!$isCovered() && !$isHeld) {
                 $rest = self::make($order, null, $payment, true, false);
                 $made = [...$made, ...array_filter([$rest])];
             }
@@ -73,6 +84,40 @@ class InvoiceService
         }
 
         return $invoice;
+    }
+
+    /**
+     * Whether an invoice is made by itself at this moment ("payment" or "dispatch"). Both switches must allow it (the YAML
+     * `ShopInvoice.auto_invoice_on_capture` and the setting under Settings → Shop → Invoicing), and the profile's `issue_on`
+     * says when: at payment, at dispatch (an order with nothing to send at payment), or never.
+     */
+    public static function issuesAutomaticallyOn(string $moment, Order $order): bool
+    {
+        if (!ShopInvoice::config()->get('auto_invoice_on_capture') || !SiteConfig::current_site_config()->InvoiceAutoOnCapture) {
+            return false;
+        }
+        $issueOn = CountryProfile::current()->issueOn();
+
+        return match ($moment) {
+            'payment' => $issueOn === 'payment' || ($issueOn === 'dispatch' && !self::hasGoods($order)),
+            'dispatch' => $issueOn === 'dispatch',
+            default => false,
+        };
+    }
+
+    /**
+     * Whether the order has something to send: a product that is not a service (silvershop-suite/vat-compliance knows which
+     * are). Without that module everything is goods.
+     */
+    public static function hasGoods(Order $order): bool
+    {
+        foreach ($order->Items() as $item) {
+            if (!DocumentTax::decide($item, $order)->isService) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -261,7 +306,8 @@ class InvoiceService
      */
     private static function finish(array $invoices): void
     {
-        foreach ($invoices as $invoice) {
+        // One that the checks kept a draft is not sent.
+        foreach (array_filter($invoices, static fn (ShopInvoice $invoice): bool => $invoice->isIssued()) as $invoice) {
             $invoice->afterIssue();
             // Optionally email the customer once the invoice is fully committed (opt-in via SiteConfig).
             if (SiteConfig::current_site_config()->InvoiceEmailOnIssue) {

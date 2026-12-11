@@ -46,3 +46,42 @@ jobs:
           SS_SQLITE_DATABASE_PATH: ":memory:"
           SS_PHPUNIT_FLUSH: '1'
         run: vendor/bin/phpunit
+
+  # The invoicing tests that need silvershop-suite/vat-compliance and silvershop-suite/store-profile (intra-Community supply,
+  # reverse charge, the VAT return, the seller's legal name) are skipped above. Here they run with both installed.
+  phpunit-with-modules:
+    name: phpunit with vat-compliance + store-profile (PHP ${{ matrix.php }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.3', '8.4']
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: pdo, sqlite3, pdo_sqlite, intl
+          coverage: none
+
+      - name: Add vat-compliance and store-profile
+        env:
+          COMPOSER_ROOT_VERSION: 1.x-dev
+        run: composer require --no-update --no-interaction "silvershop-suite/vat-compliance:^1.5" "silvershop-suite/store-profile:^1.2"
+
+      - name: Install dependencies
+        env:
+          COMPOSER_ROOT_VERSION: 1.x-dev
+        run: composer update --prefer-dist --no-interaction --no-progress
+
+      - name: Run PHPUnit
+        env:
+          SS_ENVIRONMENT_TYPE: dev
+          SS_DATABASE_CLASS: SQLite3Database
+          SS_DATABASE_NAME: ss_test
+          SS_SQLITE_DATABASE_PATH: ":memory:"
+          SS_PHPUNIT_FLUSH: '1'
+        run: vendor/bin/phpunit

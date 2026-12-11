@@ -4,6 +4,7 @@ namespace SilverShop\Invoicing;
 
 use SilverStripe\Core\Extension;
 use SilverStripe\Forms\CheckboxField;
+use SilverStripe\Forms\DropdownField;
 use SilverStripe\Forms\FieldList;
 use SilverStripe\Forms\GridField\GridField;
 use SilverStripe\Forms\GridField\GridFieldConfig_RelationEditor;
@@ -14,17 +15,51 @@ use SilverStripe\ORM\DB;
  * Enriches SilverShop's TaxClass for the "Tax" editor under Shop settings: explains the rate is a decimal
  * fraction, adds a single "default for new products" flag, a Products grid, and percentage/label helpers.
  *
+ * Since 1.4 a tax class also says what kind of VAT it is, for the text on documents (see Tax\VatCategory): standard (a
+ * rate, or 0%), zero rate, exempt (with the reason that the document prints), or the margin scheme for second-hand goods
+ * (documents show no VAT for it).
+ *
  * @property bool $IsDefault
+ * @property string $VatCategory
+ * @property ?string $VatExemptionText
+ * @property ?string $VatExemptionCode
  */
 class TaxClassCMSExtension extends Extension
 {
     private static array $db = [
         // The class pre-selected on new products (see ProductInvoiceExtension). Only one is kept default.
         'IsDefault' => 'Boolean',
+        'VatCategory' => "Enum('standard,zero,exempt,margin','standard')",
+        'VatExemptionText' => 'Varchar(255)',
+        'VatExemptionCode' => 'Varchar(30)',
     ];
+
+    public function updateFieldLabels(&$labels): void
+    {
+        $labels['VatCategory'] = _t(self::class . '.VAT_CATEGORY', 'Kind of VAT');
+        $labels['VatExemptionText'] = _t(self::class . '.EXEMPTION_TEXT', 'Reason for the exemption');
+        $labels['VatExemptionCode'] = _t(self::class . '.EXEMPTION_CODE', 'Exemption code (VATEX)');
+    }
 
     public function updateCMSFields(FieldList $fields): void
     {
+        $category = $fields->dataFieldByName('VatCategory');
+        if ($category instanceof DropdownField) {
+            $category->setSource(self::categories())->setDescription(_t(
+                self::class . '.VAT_CATEGORY_NOTE',
+                'For the text on invoices. Standard: the rate above (0% is the zero rate). Exempt: say why below. Margin '
+                . 'scheme: second-hand goods, documents show no VAT for them.'
+            ));
+        }
+        $fields->dataFieldByName('VatExemptionText')?->setDescription(_t(
+            self::class . '.EXEMPTION_TEXT_NOTE',
+            'Only for exempt: printed on the document, e.g. "Exempt from VAT, article 132(1)(i) Directive 2006/112/EC".'
+        ));
+        $fields->dataFieldByName('VatExemptionCode')?->setDescription(_t(
+            self::class . '.EXEMPTION_CODE_NOTE',
+            'Optional, for e-invoices: the code of the reason, e.g. VATEX-EU-132-1I.'
+        ));
+
         $rate = $fields->dataFieldByName('Rate');
         if ($rate) {
             $rate->setDescription(_t(
@@ -102,6 +137,29 @@ class TaxClassCMSExtension extends Extension
     {
         $rate = (float) $this->getOwner()->Rate;
         return rtrim(rtrim(number_format($rate * 100, 2, '.', ''), '0'), '.') . '%';
+    }
+
+    /**
+     * The kind of VAT, for the list view.
+     */
+    public function getVatCategoryLabel(): string
+    {
+        $categories = self::categories();
+
+        return $categories[(string) $this->getOwner()->VatCategory] ?? $categories['standard'];
+    }
+
+    /**
+     * @return array<string, string>
+     */
+    public static function categories(): array
+    {
+        return [
+            'standard' => _t(self::class . '.CAT_STANDARD', 'Standard'),
+            'zero' => _t(self::class . '.CAT_ZERO', 'Zero rate'),
+            'exempt' => _t(self::class . '.CAT_EXEMPT', 'Exempt'),
+            'margin' => _t(self::class . '.CAT_MARGIN', 'Margin scheme (second-hand goods)'),
+        ];
     }
 
     /**

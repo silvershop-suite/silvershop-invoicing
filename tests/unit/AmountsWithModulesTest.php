@@ -45,7 +45,8 @@ class AmountsWithModulesTest extends SapphireTest
             ['Rest of invoice INV-2026-00001' => [1.0, '90.00'], '=' => '90.00'],
         ], $this->linesOf($this->memos($order)));
         $this->assertStringContainsString('VAT reverse-charged', $this->memos($order)[0]->forTemplate());
-        $this->assertStringContainsString('Art. 196', $this->memos($order)[0]->forTemplate());
+        // The VAT table says it, so no note of its own.
+        $this->assertStringNotContainsString('doc__note--reverse-charge', $this->memos($order)[0]->forTemplate());
     }
 
     public function testReverseChargeInParts(): void

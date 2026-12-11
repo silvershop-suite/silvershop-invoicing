@@ -22,7 +22,8 @@ class ShopCreditMemoTest extends SapphireTest
     public function testCreditMemoSnapshotsAndReconciles(): void
     {
         $order = $this->objFromFixture(Order::class, 'order');
-        $memo = CreditMemoService::creditMemoForOrder($order);
+        // The order has no invoice in this module: the memo names the one it corrects.
+        $memo = CreditMemoService::creditMemoForOrder($order, null, null, 'OLD-1', '2026-01-05');
 
         $this->assertStringStartsWith('CM-', $memo->Number);
         $this->assertEquals((float) $order->Total(), (float) $memo->Total);
@@ -56,7 +57,7 @@ class ShopCreditMemoTest extends SapphireTest
     public function testCreditMemoIsImmutable(): void
     {
         $order = $this->objFromFixture(Order::class, 'order');
-        $memo = CreditMemoService::creditMemoForOrder($order);
+        $memo = CreditMemoService::creditMemoForOrder($order, null, null, 'OLD-1', '2026-01-05');
 
         $this->assertFalse($memo->canEdit());
         $this->assertFalse($memo->canDelete());

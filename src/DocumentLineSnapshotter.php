@@ -2,9 +2,13 @@
 
 namespace SilverShop\Invoicing;
 
+use SilverShop\Invoicing\Tax\AncillaryCosts;
+use SilverShop\Invoicing\Tax\DocumentTax;
+use SilverShop\Invoicing\Tax\TaxDecision;
 use SilverShop\Model\Modifiers\OrderModifier;
 use SilverShop\Model\Order;
 use SilverShop\Model\OrderItem;
+use SilverStripe\ORM\DataObject;
 
 /**
  * Snapshots an order's item + adjustment lines into a document's line rows. Shared by invoices and
@@ -29,6 +33,13 @@ class DocumentLineSnapshotter
         $sort = self::snapshotItems($order, $lineClass, $parentField, $parentId);
         $sort = self::snapshotModifiers($order, $lineClass, $parentField, $parentId, $sort);
         self::snapshotTaxSummary($lineClass, $parentField, $parentId, $sort, $order);
+        $lines = $lineClass::get()->filter($parentField, $parentId)->toArray();
+        DocumentVat::withUnitNet($lines, (bool) $order->getField('ReverseCharge'));
+        foreach ($lines as $line) {
+            if ($line->isChanged('UnitNet', DataObject::CHANGE_VALUE)) {
+                $line::writeAll([$line]);
+            }
+        }
     }
 
     /**
@@ -84,7 +95,7 @@ class DocumentLineSnapshotter
                 continue;
             }
 
-            $line = self::modifierLine($modifier, $lineClass);
+            $line = self::modifierLine($modifier, $lineClass, $order);
             $line->$parentField = $parentId;
             $line->Sort = ++$sort;
             // Extension point: enrich the modifier line from its source OrderModifier.
@@ -111,12 +122,14 @@ class DocumentLineSnapshotter
         ?Order $order = null
     ): int {
         // Reverse-charged orders carry no VAT (the buyer self-accounts); the reverse-charge modifier line
-        // already removed it from the total, so emit no per-rate VAT lines.
-        if ($order && $order->ReverseCharge) {
+        // already removed it from the total, so emit no per-rate VAT lines. With VAT categories each line says it: a line of
+        // the order can still have VAT.
+        $lines = $lineClass::get()->filter($parentField, $parentId)->toArray();
+        if ($order && $order->ReverseCharge && !DocumentVat::hasReversedCategory($lines)) {
             return $sort;
         }
 
-        foreach (self::taxLines($lineClass::get()->filter($parentField, $parentId)->toArray(), $lineClass) as $line) {
+        foreach (self::taxLines($lines, $lineClass) as $line) {
             $line->$parentField = $parentId;
             $line->Sort = ++$sort;
             $line->write();
@@ -155,9 +168,14 @@ class DocumentLineSnapshotter
      * A product line, not saved.
      *
      * @param class-string $lineClass
+     * @param ?TaxDecision $decision its VAT; null asks the {@link Tax\TaxDecider}
      */
-    public static function itemLine(OrderItem $item, string $lineClass, float $quantity): ShopInvoiceLine|ShopCreditMemoLine
-    {
+    public static function itemLine(
+        OrderItem $item,
+        string $lineClass,
+        float $quantity,
+        ?TaxDecision $decision = null
+    ): ShopInvoiceLine|ShopCreditMemoLine {
         $buyable = $item->hasMethod('Buyable') ? $item->Buyable() : null;
         $unit = (float) $item->UnitPrice();
 
@@ -171,27 +189,32 @@ class DocumentLineSnapshotter
         $line->QuantityText = DocumentLineText::quantity($quantity, $item);
         $line->UnitAmount = $unit;
         $line->Amount = Amount::round($unit * $quantity);
-        // Per-product VAT rate for the tax summary: the buyable may expose getTaxRate() (e.g. 0.09
-        // food / 0.21 goods). hasMethod() so an extension-provided rate is honoured. 0 = untaxed.
-        $line->TaxRate = $buyable && $buyable->hasMethod('getTaxRate') ? (float) $buyable->getTaxRate() : 0.0;
+        // The VAT of the product, by default its tax class (getTaxRate(), e.g. 0.09 food / 0.21 goods; 0 = untaxed). Since 1.4
+        // with its category, exemption and tax country, see Tax\TaxDecider.
+        ($decision ?? DocumentTax::decide($item))->applyTo($line);
         $line->OrderItemID = $item->ID;
 
         return $line;
     }
 
     /**
-     * An adjustment line, not saved.
+     * An adjustment line, not saved. Shipping and other costs get their VAT from the profile's `ancillary_vat`, see
+     * {@link AncillaryCosts}.
      *
      * @param class-string $lineClass
      */
-    public static function modifierLine(OrderModifier $modifier, string $lineClass): ShopInvoiceLine|ShopCreditMemoLine
-    {
+    public static function modifierLine(
+        OrderModifier $modifier,
+        string $lineClass,
+        ?Order $order = null
+    ): ShopInvoiceLine|ShopCreditMemoLine {
         $line = $lineClass::create();
         $line->Kind = 'Modifier';
         $line->Title = $modifier->getTableTitle();
         $line->Quantity = 1;
         $line->Amount = self::signedAmount($modifier);
         $line->OrderModifierID = $modifier->ID;
+        AncillaryCosts::apply($line, $modifier, $order ?? ($modifier->Order()->exists() ? $modifier->Order() : null));
 
         return $line;
     }

@@ -2,6 +2,7 @@
 
 namespace SilverShop\Invoicing;
 
+use SilverShop\Invoicing\Tax\VatCategory;
 use SilverShop\Model\Order;
 
 /**
@@ -16,12 +17,14 @@ final class CreditByAmount
     /**
      * @param array<string, float> $left what is left of each part: a rate, or (for prices without VAT) a line with the VAT
      * @param array<string, ShopInvoiceLine|ShopCreditMemoLine> $vatLines of the invoice or order
+     * @param array<string, array{category: ?string, rate: float, code: ?string, text: ?string}> $groups see DocumentVat::describe()
      */
     private function __construct(
         private readonly array $left,
         private readonly array $vatLines,
         private readonly bool $hasVatSummary,
-        private readonly string $of
+        private readonly string $of,
+        private readonly array $groups = []
     ) {
     }
 
@@ -37,7 +40,8 @@ final class CreditByAmount
             self::leftOf($parts, $memos, $hasVatSummary, (float) $invoice->Total, $left),
             self::vatLinesOf($lines),
             $hasVatSummary,
-            _t('SilverShop\\Invoicing\\Document.OF_INVOICE', 'invoice {number}', ['number' => $invoice->Number])
+            _t('SilverShop\\Invoicing\\Document.OF_INVOICE', 'invoice {number}', ['number' => $invoice->Number]),
+            DocumentVat::describe($lines)
         );
     }
 
@@ -55,7 +59,8 @@ final class CreditByAmount
             self::leftOf(self::partsOf($lines, $hasVatSummary, $total), $memos, $hasVatSummary, $total, $left),
             self::vatLinesOf($lines),
             $hasVatSummary,
-            _t('SilverShop\\Invoicing\\Document.OF_ORDER', 'order {number}', ['number' => $order->Reference])
+            _t('SilverShop\\Invoicing\\Document.OF_ORDER', 'order {number}', ['number' => $order->Reference]),
+            DocumentVat::describe($lines)
         );
     }
 
@@ -97,13 +102,21 @@ final class CreditByAmount
                 $line->Title = $this->vatLines[$key]->Title;
                 $line->OrderModifierID = $this->vatLines[$key]->OrderModifierID;
             } else {
-                $rate = (float) $key;
+                // A rate, or since 1.4 a VAT category with the rate the prices were made with ("K:0.2100").
+                [$category, $rate] = DocumentVat::parseKey((string) $key);
                 $line->Kind = 'Item';
-                $line->Title = $title . ($rates > 1 ? sprintf(' (%s)', self::rateLabel($rate)) : '');
+                $line->Title = $title . ($rates > 1 ? sprintf(' (%s)', self::rateLabel((string) $key)) : '');
                 $line->ExactQuantity = 1;
                 $line->QuantityText = '1';
                 $line->UnitAmount = $part;
                 $line->TaxRate = $rate;
+                if ($category !== null) {
+                    $line->TaxCategory = $category;
+                    $line->ExemptionCode = $this->groups[$key]['code'] ?? (VatCategory::EXEMPTION_CODES[$category] ?? null);
+                    $line->ExemptionText = $this->groups[$key]['text'] ?? null;
+                } elseif (isset($this->groups[$key]['category'])) {
+                    $line->TaxCategory = $this->groups[$key]['category'];
+                }
             }
             $lines[] = $line;
         }
@@ -131,15 +144,20 @@ final class CreditByAmount
         foreach (self::partsOf($lines, $this->hasVatSummary, $total) as $key => $amount) {
             // Each line is rounded.
             if (!isset($this->vatLines[$key]) && Amount::cents($amount) > Amount::cents($this->left[$key] ?? 0) + count($lines)) {
-                return self::rateLabel((float) $key);
+                return self::rateLabel((string) $key);
             }
         }
 
         return null;
     }
 
-    private static function rateLabel(float $rate): string
+    private static function rateLabel(string $key): string
     {
+        [$category, $rate] = DocumentVat::parseKey($key);
+        if ($category !== null) {
+            return VatCategory::text($category);
+        }
+
         return $rate > 0 ? DocumentVat::label($rate) : _t('SilverShop\\Invoicing\\Tax.NONE', 'no VAT');
     }
 

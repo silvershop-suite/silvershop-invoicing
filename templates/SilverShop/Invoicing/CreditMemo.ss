@@ -17,9 +17,10 @@
             <td>
                 $SiteConfig.InvoiceLogoImageTag
                 <div class="brand">$SiteConfig.InvoiceSellerNameOrDefault</div>
+                <% if $SiteConfig.InvoiceTradingName %><p class="brand__trading"><%t SilverShop\Invoicing\Document.TRADING_AS "trading as {name}" name=$SiteConfig.InvoiceTradingName %></p><% end_if %>
                 <% if $SiteConfig.InvoiceSellerAddressHTML %><p class="brand__addr">$SiteConfig.InvoiceSellerAddressHTML</p><% end_if %>
                 <% if $SiteConfig.InvoiceVatNumberOrDefault %><p class="brand__meta"><%t SilverShop\Invoicing\Document.VAT "VAT" %> $SiteConfig.InvoiceVatNumberOrDefault</p><% end_if %>
-                <% if $SiteConfig.InvoiceRegistrationNumber %><p class="brand__meta"><%t SilverShop\Invoicing\Document.REG "Reg." %> $SiteConfig.InvoiceRegistrationNumber</p><% end_if %>
+                <% if $SiteConfig.InvoiceRegistrationNumberOrDefault %><p class="brand__meta">$SiteConfig.InvoiceRegistrationLabel $SiteConfig.InvoiceRegistrationNumberOrDefault</p><% end_if %>
             </td>
             <td class="head__right">
                 <div class="doc__title"><%t SilverShop\Invoicing\Document.CREDITMEMO_TITLE "Credit Memo" %></div>
@@ -34,10 +35,10 @@
         <tr>
             <td>
                 <p class="party__label"><%t SilverShop\Invoicing\Document.CREDITED_TO "Credited to" %></p>
-                <p class="party__body"><% if $Order.BillingAddress %>$Order.BillingAddress<br /><% else %>$Order.Name<br /><% end_if %>$Order.LatestEmail</p>
+                <p class="party__body"><% if $Order.BillingAddress %>$Order.BillingAddress<br /><% else %>$Order.Name<br /><% end_if %>$Order.LatestEmail<% if $BuyerVat %><br /><%t SilverShop\Invoicing\Document.VAT "VAT" %> $BuyerVat<% end_if %></p>
             </td>
             <td>
-                <% if $Invoice %><p class="party__label"><%t SilverShop\Invoicing\Document.AGAINST_INVOICE "Against invoice" %></p><p class="party__body">$Invoice.Number</p><% end_if %>
+                <% if $OriginalNumber %><p class="party__label"><%t SilverShop\Invoicing\Document.AGAINST_INVOICE "Against invoice" %></p><p class="party__body">$OriginalNumber<% if $OriginalDate %> &middot; $OriginalDate.Nice<% end_if %></p><% end_if %>
                 <% if $Reason %><p class="party__note">$Reason</p><% end_if %>
             </td>
         </tr>
@@ -48,16 +49,26 @@
             <tr>
                 <th class="desc"><%t SilverShop\Invoicing\Document.DESCRIPTION "Description" %></th>
                 <th class="num"><%t SilverShop\Invoicing\Document.QTY "Qty" %></th>
-                <th class="num"><%t SilverShop\Invoicing\Document.UNIT "Unit" %></th>
-                <th class="num"><%t SilverShop\Invoicing\Document.AMOUNT "Amount" %></th>
+                <% if $UnitPriceColumns == 'gross' %>
+                    <th class="num"><%t SilverShop\Invoicing\Document.UNIT "Unit" %></th>
+                <% else %>
+                    <th class="num"><%t SilverShop\Invoicing\Document.UNIT_NET "Unit excl. VAT" %></th>
+                    <% if $UnitPriceColumns == 'both' %><th class="num"><%t SilverShop\Invoicing\Document.UNIT_GROSS "Unit incl. VAT" %></th><% end_if %>
+                <% end_if %>
+                <th class="num"><% if $UnitPriceColumns != 'gross' && $PricesIncludeVat %><%t SilverShop\Invoicing\Document.AMOUNT_GROSS "Amount incl. VAT" %><% else %><%t SilverShop\Invoicing\Document.AMOUNT "Amount" %><% end_if %></th>
             </tr>
         </thead>
         <tbody>
             <% loop $ItemLines %>
                 <tr>
-                    <td class="desc">$Title<% if $Details %><div class="details">$Details</div><% end_if %><% if $SKU %><span class="sku"><%t SilverShop\Invoicing\Document.SKU "SKU" %> $SKU</span><% end_if %></td>
+                    <td class="desc">$Title<% if $Details %><div class="details">$Details</div><% end_if %><% if $VatNote %><div class="details vat-note">$VatNote</div><% end_if %><% if $SKU %><span class="sku"><%t SilverShop\Invoicing\Document.SKU "SKU" %> $SKU</span><% end_if %></td>
                     <td class="num"><% if $QuantityText %>$QuantityText<% else %>$Quantity<% end_if %></td>
-                    <td class="num">$UnitAmount.Nice</td>
+                    <% if $Up.UnitPriceColumns == 'gross' %>
+                        <td class="num">$UnitAmount.Nice</td>
+                    <% else %>
+                        <td class="num">$UnitNetAmount.Nice</td>
+                        <% if $Up.UnitPriceColumns == 'both' %><td class="num">$UnitAmount.Nice</td><% end_if %>
+                    <% end_if %>
                     <td class="num">$Amount.Nice</td>
                 </tr>
             <% end_loop %>
@@ -84,7 +95,8 @@
 
     <% include SilverShop\Invoicing\Includes\VatTable %>
 
-    <% if $Invoice.ReverseCharge && not $IsFromBefore13 %><div class="doc__note doc__note--reverse-charge">$Invoice.ReverseChargeNote</div><% end_if %>
+    <%-- The legal note when the VAT table doesn't already say that the customer pays the VAT. --%>
+    <% if not $IsFromBefore13 && not $VatTable.ShowsReverseCharge %><% if $ReverseChargeNote %><div class="doc__note doc__note--reverse-charge">$ReverseChargeNote</div><% else_if $Invoice.ReverseCharge %><div class="doc__note doc__note--reverse-charge">$Invoice.ReverseChargeNote</div><% end_if %><% end_if %>
 
     <% if $CustomerNote %><div class="doc__note">$CustomerNote</div><% end_if %>
 

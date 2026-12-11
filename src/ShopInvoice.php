@@ -23,6 +23,10 @@ use SilverStripe\SiteConfig\SiteConfig;
  * @property float  $AmountPaid
  * @property float  $AmountDue
  * @property ?string $PayBy
+ * @property ?string $SupplyDate
+ * @property ?string $SupplyDateType
+ * @property ?string $IssueProblem
+ * @property bool   $SmallBusiness
  * @method   Order   Order()
  * @method   Payment Payment()
  * @method   \SilverStripe\ORM\HasManyList<ShopInvoiceLine> Lines()
@@ -49,6 +53,14 @@ class ShopInvoice extends DataObject
         'AmountPaid' => ShopCurrency::class,
         'AmountDue' => ShopCurrency::class,
         'PayBy' => 'Date',
+        // The date of the supply (dispatch), or of the payment when that came first. Printed when it isn't the date of issue
+        // (article 226(7) of Directive 2006/112/EC). NULL on an invoice from before 1.4.
+        'SupplyDate' => 'Date',
+        'SupplyDateType' => "Enum('delivery,payment','delivery')",
+        // Why a draft that should have issued itself (at a payment) is still a draft, see DocumentValidator.
+        'IssueProblem' => 'Text',
+        // Issued under the small business scheme: no VAT on it.
+        'SmallBusiness' => 'Boolean',
     ];
 
     // New invoices start as an editable draft (CMS "Create invoice"); the auto/service paths set Issued.
@@ -153,13 +165,60 @@ class ShopInvoice extends DataObject
     }
 
     /**
-     * Not when the customer has to pay the VAT (silvershop-suite/vat-compliance).
+     * Not when the customer has to pay the VAT (silvershop-suite/vat-compliance). With VAT categories each line says it, so
+     * the lines with VAT have their summary, also on an order with reverse charge.
      */
     protected function hasVatSummary(): bool
     {
         $order = $this->Order();
 
-        return !$order->exists() || !$order->ReverseCharge;
+        return !$order->exists() || !$order->ReverseCharge || DocumentVat::hasReversedCategory($this->Lines());
+    }
+
+    /**
+     * The date of the supply, for an invoice that is issued now: when the order was sent, else when it was paid. Staff can
+     * fill it in on a draft.
+     */
+    protected function recordIssue(): void
+    {
+        $order = $this->Order();
+        if ($this->SupplyDate || !$order->exists()) {
+            return;
+        }
+        if ($order->Dispatched) {
+            $this->SupplyDate = date('Y-m-d', strtotime((string) $order->Dispatched));
+            $this->SupplyDateType = 'delivery';
+
+            return;
+        }
+        $paid = $order->Paid ?: null;
+        if (!$paid) {
+            $payment = $this->Payment()->exists() && $this->Payment()->Status === 'Captured'
+                ? $this->Payment()
+                : $order->Payments()->filter('Status', 'Captured')->sort('Created')->first();
+            $paid = $payment ? ((string) $payment->LastEdited ?: (string) $payment->Created) : null;
+        }
+        if ($paid) {
+            $this->SupplyDate = date('Y-m-d', strtotime((string) $paid));
+            $this->SupplyDateType = 'payment';
+        }
+    }
+
+    /**
+     * Whether the invoice prints the date of the supply: only when it isn't the date of issue.
+     */
+    public function ShowSupplyDate(): bool
+    {
+        $issued = (string) ($this->Issued ?: DBDatetime::now()->getValue());
+
+        return $this->SupplyDate && date('Y-m-d', strtotime((string) $this->SupplyDate)) !== date('Y-m-d', strtotime($issued));
+    }
+
+    public function SupplyDateLabel(): string
+    {
+        return $this->SupplyDateType === 'payment'
+            ? _t('SilverShop\\Invoicing\\Document.PAYMENT_DATE', 'Date of payment')
+            : _t('SilverShop\\Invoicing\\Document.SUPPLY_DATE', 'Date of supply');
     }
 
     /**

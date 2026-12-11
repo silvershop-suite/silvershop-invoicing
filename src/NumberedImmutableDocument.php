@@ -5,6 +5,9 @@ namespace SilverShop\Invoicing;
 use LeKoala\CmsActions\CustomAction;
 use LeKoala\CmsActions\CustomLink;
 use Psr\Log\LoggerInterface;
+use SilverShop\Invoicing\Check\DocumentCheck;
+use SilverShop\Invoicing\Check\DocumentValidator;
+use SilverShop\Invoicing\Tax\VatCategory;
 use SilverShop\Model\Order;
 use SilverShop\ORM\FieldType\ShopCurrency;
 use SilverStripe\Admin\LeftAndMain;
@@ -77,6 +80,7 @@ trait NumberedImmutableDocument
             if (!$this->Issued) {
                 $this->Issued = DBDatetime::now()->getValue();
             }
+            $this->recordIssue();
             // Before the number, so that an error in it doesn't use one up.
             $this->checkTotal();
             if (!$this->PaymentStatus) {
@@ -92,6 +96,13 @@ trait NumberedImmutableDocument
         }
 
         parent::onBeforeWrite();
+    }
+
+    /**
+     * What a document records when it is issued, besides its number and payment: the date of supply of an invoice.
+     */
+    protected function recordIssue(): void
+    {
     }
 
     /**
@@ -122,7 +133,8 @@ trait NumberedImmutableDocument
     {
         $document = static::create();
         $document->skipLineSnapshot = true;
-        foreach (['Status' => 'Draft', 'PaymentID' => (int) $payment?->ID] + $fields as $field => $value) {
+        $profile = ['SmallBusiness' => CountryProfile::current()->isSmallBusiness()];
+        foreach (['Status' => 'Draft', 'PaymentID' => (int) $payment?->ID] + $fields + $profile as $field => $value) {
             $document->$field = $value;
         }
         $total = self::sumOf($lines);
@@ -136,12 +148,70 @@ trait NumberedImmutableDocument
         $document->write();
         $document->writeLines($lines);
 
+        if ($issue && $document->holdIfNotRight()) {
+            $issue = false;
+        }
         if ($issue) {
             $document->Status = 'Issued';
             $document->write();
         }
 
         return $document;
+    }
+
+    /**
+     * The checks before issuing, see {@link DocumentValidator}.
+     */
+    public function checkBeforeIssue(): DocumentCheck
+    {
+        return Injector::inst()->get(DocumentValidator::class)->check($this);
+    }
+
+    /**
+     * For a document that issues itself (a payment, a refund, a dispatch): when the checks find an error, it stays a draft with
+     * the reason, the log says so, and it is in Reports → Invoices to check. Never an exception: that would stop a payment.
+     *
+     * @return bool whether it is held
+     */
+    public function holdIfNotRight(): bool
+    {
+        try {
+            $check = $this->checkBeforeIssue();
+        } catch (Throwable $e) {
+            Injector::inst()->get(LoggerInterface::class)->error('Invoicing: the checks before issuing failed', ['exception' => $e]);
+
+            return false;
+        }
+        if ($check->isOk()) {
+            if ($this->IssueProblem) {
+                $this->setIssueProblem('');
+            }
+
+            return false;
+        }
+
+        $this->setIssueProblem($check->message());
+        Injector::inst()->get(LoggerInterface::class)->warning(sprintf(
+            'Invoicing, order %d: %s %d stays a draft: %s',
+            $this->OrderID,
+            static::class,
+            $this->ID,
+            $check->message()
+        ));
+
+        return true;
+    }
+
+    /**
+     * Without writing the document: that would snapshot or recalculate it.
+     */
+    private function setIssueProblem(string $problem): void
+    {
+        $this->setField('IssueProblem', $problem === '' ? null : $problem);
+        DB::prepared_query(
+            sprintf('UPDATE "%s" SET "IssueProblem" = ? WHERE "ID" = ?', static::getSchema()->tableName(static::class)),
+            [$problem === '' ? null : $problem, $this->ID]
+        );
     }
 
     /**
@@ -207,6 +277,11 @@ trait NumberedImmutableDocument
                 'There is nothing on this document. Delete the draft.'
             ));
         }
+        $check = $this->checkBeforeIssue();
+        if (!$check->isOk()) {
+            throw ValidationException::create($check->message());
+        }
+        $this->setField('IssueProblem', null);
     }
 
     /**
@@ -299,6 +374,9 @@ trait NumberedImmutableDocument
         foreach ($areNew ? $lines : [] as $line) {
             $line->$parent = $this->ID;
             $line->Sort = ++$sort;
+        }
+        if ($areNew) {
+            DocumentVat::withUnitNet($lines, $this->isReverseCharged());
         }
         $this->Lines()->dataClass()::writeAll($lines);
     }
@@ -603,6 +681,10 @@ trait NumberedImmutableDocument
      * The VAT table under the totals: for each rate the amount without VAT and the VAT, and the totals of both. See
      * {@link DocumentVat::table()}. In a template: Rows (each with Rate, Note, Net, Vat), Net, Vat and IsReverseCharge.
      *
+     * Since version 1.4 a row per VAT category too, with its text: zero rate, exempt (with the reason), intra-Community supply,
+     * reverse charge, export, outside the scope. Goods under the margin scheme, and everything with the small business scheme,
+     * show no VAT at all: they are in Notes (each with Text and Amount) instead of the rows. HasRows says whether there are rows.
+     *
      * Null for a document without VAT, and for one from before version 1.3: that keeps the page it was issued with.
      */
     public function VatTable(): ?ArrayData
@@ -612,36 +694,77 @@ trait NumberedImmutableDocument
         }
 
         $isReverseCharge = $this->isReverseCharged();
-        $table = DocumentVat::table($this->Lines()->toArray(), $isReverseCharge);
-        $hasRates = (bool) array_filter(array_keys($table), static fn (string $rate): bool => (float) $rate > 0);
-        if (!$hasRates && !$isReverseCharge) {
+        $lines = $this->Lines()->toArray();
+        $table = DocumentVat::table($lines, $isReverseCharge);
+        $groups = DocumentVat::describe($lines);
+        $profile = CountryProfile::current();
+        $money = static fn (float $amount): DBField => DBField::create_field(ShopCurrency::class, $amount);
+        $isCategorised = (bool) array_filter($groups, static fn (array $group): bool => $group['category'] !== null);
+        $isWholeReversed = $isReverseCharge && !DocumentVat::hasReversedCategory($lines);
+
+        $rows = [];
+        $notes = [];
+        $hasVat = false;
+        foreach ($table as $key => [$without, $in]) {
+            [$category, $rate] = DocumentVat::parseKey($key);
+            $group = $groups[$key] ?? ['category' => $category, 'rate' => $rate, 'code' => null, 'text' => null];
+            if ($this->getField('SmallBusiness') || $category === VatCategory::MARGIN) {
+                // No VAT may be shown: only the text, with the amount.
+                $text = $this->getField('SmallBusiness') ? VatCategory::smallBusinessText($profile) : VatCategory::text($category, $profile);
+                $notes[$text] = ($notes[$text] ?? 0) + Amount::cents($without) + Amount::cents($in);
+                continue;
+            }
+            if ($category === null) {
+                $label = $rate > 0 ? DocumentVat::percentage($rate) : _t('SilverShop\\Invoicing\\VatTable.NONE', 'No VAT');
+                $note = $isWholeReversed ? DocumentVat::reverseChargeText() : '';
+                $id = $key;
+                $hasVat = $hasVat || $rate > 0 || $isWholeReversed;
+            } else {
+                $label = VatCategory::text($category, $profile);
+                $note = $category === VatCategory::EXEMPT ? (string) $group['text'] : '';
+                // Each category is one row, whatever rate the prices were made with.
+                $id = $category . ':' . $note;
+                $hasVat = true;
+            }
+            $rows[$id] ??= ['Rate' => $label, 'RateValue' => $category === null ? $rate : 0.0, 'Note' => $note, 'Net' => 0, 'Vat' => 0,
+                'Category' => (string) $category];
+            $rows[$id]['Net'] += Amount::cents($without);
+            $rows[$id]['Vat'] += Amount::cents($in);
+        }
+        if (!$hasVat && !$isReverseCharge && !$notes) {
             return null;
         }
+        if (!$hasVat && !$isReverseCharge && !$isCategorised) {
+            $rows = [];
+        }
 
-        $money = static fn (float $amount): DBField => DBField::create_field(ShopCurrency::class, $amount);
-        $note = $isReverseCharge ? DocumentVat::reverseChargeText() : '';
-        $rows = ArrayList::create();
+        $list = ArrayList::create();
         $net = 0;
         $vat = 0;
-        foreach ($table as $rate => [$without, $in]) {
-            $rows->push(ArrayData::create([
-                'Rate' => (float) $rate > 0
-                    ? DocumentVat::percentage((float) $rate)
-                    : _t('SilverShop\\Invoicing\\VatTable.NONE', 'No VAT'),
-                'RateValue' => (float) $rate,
-                'Note' => $note,
-                'Net' => $money($without),
-                'Vat' => $money($in),
-            ]));
-            $net += Amount::cents($without);
-            $vat += Amount::cents($in);
+        foreach ($rows as $row) {
+            $net += $row['Net'];
+            $vat += $row['Vat'];
+            $list->push(ArrayData::create(['Net' => $money(Amount::fromCents($row['Net'])), 'Vat' => $money(Amount::fromCents($row['Vat']))] + $row));
+        }
+        $noteList = ArrayList::create();
+        foreach ($notes as $text => $cents) {
+            $noteList->push(ArrayData::create(['Text' => $text, 'Amount' => $money(Amount::fromCents($cents))]));
         }
 
         return ArrayData::create([
-            'Rows' => $rows,
+            'Rows' => $list,
+            'HasRows' => $list->count() > 0,
             'Net' => $money(Amount::fromCents($net)),
             'Vat' => $money(Amount::fromCents($vat)),
             'IsReverseCharge' => $isReverseCharge,
+            // Whether a row already says that the customer pays the VAT (intra-Community supply, reverse charge): then the
+            // document needs no note of its own for it.
+            'ShowsReverseCharge' => (bool) array_filter(
+                $rows,
+                static fn (array $row): bool => in_array($row['Category'], VatCategory::REVERSED, true)
+                    || ($row['Category'] === '' && $row['Note'] !== '')
+            ),
+            'Notes' => $noteList,
         ]);
     }
 
@@ -652,10 +775,105 @@ trait NumberedImmutableDocument
     {
         $invoice = $this instanceof ShopCreditMemo ? $this->Invoice() : $this;
         $order = $this->Order();
+        $lines = $this->isInDB() ? $this->Lines()->toArray() : [];
 
         return ($invoice->exists() && $invoice->getField('ReverseCharge'))
             || ($order->exists() && $order->getField('ReverseCharge'))
-            || (bool) array_filter($this->Lines()->toArray(), [DocumentVat::class, 'isRemovedVat']);
+            || (bool) array_filter($lines, [DocumentVat::class, 'isRemovedVat'])
+            || DocumentVat::hasReversedCategory($lines);
+    }
+
+    /**
+     * Whether the customer is a business: it gave a VAT number or a company name (silvershop-suite/vat-compliance asks for
+     * both at the checkout).
+     */
+    public function IsBusinessBuyer(): bool
+    {
+        $order = $this->Order();
+        if (trim((string) $this->BuyerVat()) !== '' || ($order->exists() && $order->getField('IsBusiness'))) {
+            return true;
+        }
+        foreach ($order->exists() ? [$order->BillingAddress(), $order->ShippingAddress()] : [] as $address) {
+            if ($address && $address->exists() && trim((string) $address->Company) !== '') {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether the order has the customer's address: street, city and country.
+     */
+    public function HasBuyerAddress(): bool
+    {
+        $order = $this->Order();
+        $address = $order->exists() ? $order->BillingAddress() : null;
+        if (!$address || !$address->exists()) {
+            $address = $order->exists() ? $order->ShippingAddress() : null;
+        }
+
+        return $address && $address->exists() && trim((string) $address->Address) !== '' && trim((string) $address->City) !== ''
+            && trim((string) $address->Country) !== '';
+    }
+
+    /**
+     * The customer's VAT number: as the document recorded it (silvershop-suite/vat-compliance), else that of its invoice, else
+     * that of the order.
+     */
+    public function BuyerVat(): string
+    {
+        $own = $this->hasField('BuyerVatNumber') ? trim((string) $this->getField('BuyerVatNumber')) : '';
+        $invoice = $this instanceof ShopCreditMemo ? $this->Invoice() : null;
+        $fromInvoice = $invoice && $invoice->exists() && $invoice->hasField('BuyerVatNumber')
+            ? trim((string) $invoice->getField('BuyerVatNumber'))
+            : '';
+        $order = $this->Order();
+        $fromOrder = $order->exists() && $order->hasField('VATNumber') ? trim((string) $order->getField('VATNumber')) : '';
+
+        return $own ?: $fromInvoice ?: $fromOrder;
+    }
+
+    /**
+     * Whether the prices on the document have the VAT in them (no tax modifier adds it).
+     */
+    public function PricesIncludeVat(): bool
+    {
+        return !array_filter($this->Lines()->toArray(), [DocumentVat::class, 'isAddedVat']);
+    }
+
+    /**
+     * Which unit prices the lines show: "net", "gross" or "both", from the profile's `unit_price_display`. A document from
+     * before version 1.4 has no unit price without VAT, and keeps its column.
+     */
+    public function UnitPriceColumns(): string
+    {
+        $first = $this->ItemLines()->first();
+        if (!$first || ((float) $first->UnitNet === 0.0 && (float) $first->UnitAmount !== 0.0)) {
+            return 'gross';
+        }
+
+        return match (CountryProfile::current()->unitPriceDisplay()) {
+            'net' => 'net',
+            'both' => 'both',
+            'net_for_business' => $this->IsBusinessBuyer() ? 'net' : 'gross',
+            default => 'gross',
+        };
+    }
+
+    /**
+     * For staff in the CMS: the problem that kept the document from being issued by itself, and the checks of a draft.
+     */
+    public function CheckSummary(): ?DocumentCheck
+    {
+        if ($this->isIssued() || !$this->isInDB()) {
+            return null;
+        }
+        try {
+            return $this->checkBeforeIssue();
+        } catch (Throwable $e) {
+            return null;
+        }
     }
 
     public function Subtotal(): DBField
@@ -834,6 +1052,30 @@ trait NumberedImmutableDocument
             ), 'Status');
         }
 
+        // What the checks before issuing say about this draft (the details of the shop, the customer, the VAT).
+        $check = $this->CheckSummary();
+        $messages = $check ? [...array_map(static fn (string $error): array => ['error', $error], $check->errors),
+            ...array_map(static fn (string $warning): array => ['warning', $warning], $check->warnings)] : [];
+        foreach ($messages as $i => [$type, $message]) {
+            $fields->addFieldToTab('Root.Main', LiteralField::create(
+                'DocumentCheck' . $i,
+                sprintf('<p class="message %s">%s</p>', $type === 'error' ? 'bad' : 'warning', Convert::raw2xml($message))
+            ), 'Status');
+        }
+        $fields->removeByName(['IssueProblem', 'SupplyDateType']);
+        if (!$this instanceof ShopCreditMemo || $this->InvoiceID) {
+            $fields->removeByName(['OriginalInvoiceNumber', 'OriginalInvoiceDate']);
+        }
+        $fields->dataFieldByName('SupplyDate')?->setDescription(_t(
+            'SilverShop\\Invoicing\\Document.SUPPLY_DATE_DESC',
+            'When the order was delivered, if that was before this invoice. Empty: the date it was sent, or paid. Printed when it '
+            . 'is not the date of the invoice.'
+        ));
+        $fields->dataFieldByName('OriginalInvoiceNumber')?->setDescription(_t(
+            'SilverShop\\Invoicing\\Document.ORIGINAL_DESC',
+            'The order has no invoice in this module. A credit memo has to name the invoice it corrects: fill in its number and date.'
+        ));
+
         // Show who/what the document is for, next to the order relation.
         $order = $this->Order();
         if ($order && $order->exists()) {
@@ -901,7 +1143,7 @@ trait NumberedImmutableDocument
 
         // A draft is editable: keep the header/relation fields read-only (issue via the button, not by
         // hand), let staff edit only the customer note and the line quantities.
-        foreach (['Status', 'Number', 'Issued', 'Total', 'Currency', 'Locale', 'EmailSent', 'Order', 'Payment', 'Invoice'] as $name) {
+        foreach (['Status', 'Number', 'Issued', 'Total', 'Currency', 'Locale', 'EmailSent', 'Order', 'Payment', 'Invoice', 'SmallBusiness'] as $name) {
             if ($field = $fields->dataFieldByName($name)) {
                 $fields->makeFieldReadonly($field);
             }
@@ -1071,9 +1313,9 @@ trait NumberedImmutableDocument
      */
     private function takeNote(mixed $data): void
     {
-        foreach (['CustomerNote', 'Reason'] as $field) {
+        foreach (['CustomerNote', 'Reason', 'SupplyDate', 'OriginalInvoiceNumber', 'OriginalInvoiceDate'] as $field) {
             if (is_array($data) && is_string($data[$field] ?? null) && $this->hasDatabaseField($field)) {
-                $this->$field = $data[$field];
+                $this->$field = $data[$field] === '' && str_contains($field, 'Date') ? null : $data[$field];
             }
         }
     }
@@ -1090,7 +1332,20 @@ trait NumberedImmutableDocument
         $this->takeNote($data);
         $this->issue();
 
-        return _t('SilverShop\\Invoicing\\Document.ISSUED_OK', 'Issued {number}.', ['number' => $this->Number]);
+        return trim(_t('SilverShop\\Invoicing\\Document.ISSUED_OK', 'Issued {number}.', ['number' => $this->Number]) . ' '
+            . $this->warningsAfterIssue());
+    }
+
+    /**
+     * The warnings of the checks, for the message after issuing.
+     */
+    private function warningsAfterIssue(): string
+    {
+        try {
+            return implode(' ', $this->checkBeforeIssue()->warnings);
+        } catch (Throwable $e) {
+            return '';
+        }
     }
 
     /**

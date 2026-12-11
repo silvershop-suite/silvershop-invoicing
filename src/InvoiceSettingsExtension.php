@@ -19,6 +19,7 @@ use SilverStripe\Forms\TextareaField;
 use SilverStripe\Forms\TextField;
 use SilverStripe\ORM\FieldType\DBField;
 use SilverStripe\ORM\FieldType\DBHTMLText;
+use SilverStripe\i18n\i18n;
 
 /**
  * Central invoice settings, stored on SiteConfig: seller identity (logo, name, address, VAT /
@@ -33,6 +34,9 @@ use SilverStripe\ORM\FieldType\DBHTMLText;
  * @property string $InvoicePaperSize
  * @property int    $InvoicePaymentDays
  * @property string $InvoicePaymentText
+ * @property string $InvoiceSellerCountry
+ * @property bool   $InvoiceSmallBusiness
+ * @property string $InvoiceIssueOn
  */
 class InvoiceSettingsExtension extends Extension
 {
@@ -48,6 +52,12 @@ class InvoiceSettingsExtension extends Extension
         'InvoiceUseCustomerLocale' => 'Boolean',
         'InvoicePaymentDays' => 'Int',
         'InvoicePaymentText' => 'Text',
+        // The shop's country for the rules of its documents (CountryProfile), when silvershop-suite/store-profile has none.
+        'InvoiceSellerCountry' => 'Varchar(2)',
+        // The small business scheme (KOR in the Netherlands): documents show no VAT.
+        'InvoiceSmallBusiness' => 'Boolean',
+        // When an invoice is made by itself: payment or dispatch. Empty: what the country profile says (issue_on).
+        'InvoiceIssueOn' => 'Varchar(16)',
     ];
 
     private static array $has_one = [
@@ -68,7 +78,8 @@ class InvoiceSettingsExtension extends Extension
             ? [
                 LiteralField::create('SellerFromProfile', '<p class="message notice">' . _t(
                     self::class . '.SELLER_FROM_PROFILE',
-                    'The seller name, address, VAT number and logo come from the <strong>Store profile</strong> tab.'
+                    'The legal name, address, country, VAT number, registration number and logo come from the '
+                    . '<strong>Store profile</strong> tab.'
                 ) . '</p>'),
             ]
             : [
@@ -78,6 +89,12 @@ class InvoiceSettingsExtension extends Extension
                 TextField::create('InvoiceSellerName', _t(self::class . '.SELLER_NAME', 'Seller name'))
                     ->setDescription(_t(self::class . '.SELLER_NAME_DESC', 'Shown as the sender. Defaults to the site title when empty.')),
                 TextareaField::create('InvoiceSellerAddress', _t(self::class . '.SELLER_ADDRESS', 'Seller address')),
+                DropdownField::create('InvoiceSellerCountry', _t(self::class . '.SELLER_COUNTRY', 'Country'), self::countries())
+                    ->setEmptyString(_t(self::class . '.SELLER_COUNTRY_NONE', '(not set: no country rules)'))
+                    ->setDescription(_t(
+                        self::class . '.SELLER_COUNTRY_DESC',
+                        'The rules for documents of this country: VAT on shipping, unit prices, required details.'
+                    )),
                 TextField::create('InvoiceVatNumber', _t(self::class . '.VAT_NUMBER', 'VAT number')),
             ];
 
@@ -88,7 +105,15 @@ class InvoiceSettingsExtension extends Extension
             ])
                 ->setDescription(_t(self::class . '.PAPER_SIZE_DESC', 'A4 is the European standard; Letter is US.')),
         ], $identity, [
-            TextField::create('InvoiceRegistrationNumber', _t(self::class . '.REG_NUMBER', 'Registration / company no.')),
+            TextField::create('InvoiceRegistrationNumber', _t(self::class . '.REG_NUMBER', 'Registration / company no.'))
+                ->setDescription($this->usesStoreProfile() && $this->getOwner()->hasField('RegistrationNumber')
+                    ? _t(self::class . '.REG_NUMBER_FALLBACK', 'Only printed when the store profile has no registration number.')
+                    : ''),
+            CheckboxField::create('InvoiceSmallBusiness', _t(self::class . '.SMALL_BUSINESS', 'Small business scheme'))
+                ->setDescription(_t(
+                    self::class . '.SMALL_BUSINESS_DESC',
+                    'On: invoices and credit memos show no VAT, and say why. Set the rate of your tax classes to 0% too.'
+                )),
             NumericField::create('InvoicePaymentDays', _t(self::class . '.PAYMENT_DAYS', 'Days to pay'))
                 ->setDescription(_t(self::class . '.PAYMENT_DAYS_DESC', 'Only on an invoice that is not paid yet: prints the last day to pay. 0 prints no date.')),
             TextareaField::create('InvoicePaymentText', _t(self::class . '.PAYMENT_TEXT', 'How to pay'))
@@ -97,6 +122,7 @@ class InvoiceSettingsExtension extends Extension
                 ->setDescription(_t(self::class . '.FOOTER_TEXT_DESC', 'Payment terms / thank-you note printed at the bottom of every document.')),
             CheckboxField::create('InvoiceAutoOnCapture', _t(self::class . '.AUTO_ON_CAPTURE', 'Automatically create and issue an invoice when a payment is captured'))
                 ->setDescription(_t(self::class . '.AUTO_ON_CAPTURE_DESC', 'On: paid orders get a finalised invoice automatically. The first payment gives one invoice for the whole order, and later payments are counted on it. Off: staff create invoices manually (as drafts) from each order.')),
+            $this->issueOnField(),
             CheckboxField::create('InvoiceEmailOnIssue', _t(self::class . '.EMAIL_ON_ISSUE', 'Email the invoice to the customer when it is issued'))
                 ->setDescription(_t(self::class . '.EMAIL_ON_ISSUE_DESC', 'Automatically emails the PDF to the order email on capture. You can also email manually from each document.')),
             CheckboxField::create('InvoiceUseCustomerLocale', _t(self::class . '.USE_CUSTOMER_LOCALE', 'Issue documents in the customer\'s language'))
@@ -114,6 +140,7 @@ class InvoiceSettingsExtension extends Extension
             $taxColumns->setDisplayFields([
                 'Title' => _t(self::class . '.COL_TITLE', 'Title'),
                 'RatePercent' => _t(self::class . '.COL_RATE', 'Rate'),
+                'VatCategoryLabel' => _t(self::class . '.COL_KIND', 'Kind'),
                 'DefaultLabel' => _t(self::class . '.COL_DEFAULT', 'Default'),
             ]);
         }
@@ -135,6 +162,39 @@ class InvoiceSettingsExtension extends Extension
     }
 
     /**
+     * When an invoice is made by itself: at payment or when the order is sent. Empty follows the country profile.
+     */
+    private function issueOnField(): DropdownField
+    {
+        $moments = self::issueMoments();
+        $default = $moments[CountryProfile::current()->profileIssueOn()] ?? '';
+
+        return DropdownField::create('InvoiceIssueOn', _t(self::class . '.ISSUE_ON', 'When the invoice is made'), [
+            'payment' => $moments['payment'],
+            'dispatch' => $moments['dispatch'],
+        ])
+            ->setEmptyString(_t(self::class . '.ISSUE_ON_DEFAULT', 'Default of the country: {moment}', [
+                'moment' => mb_strtolower(mb_substr($default, 0, 1)) . mb_substr($default, 1),
+            ]))
+            ->setDescription(_t(
+                self::class . '.ISSUE_ON_DESC',
+                'Only when the invoice is made by itself (above). An order with nothing to send, such as a download, is invoiced at payment.'
+            ));
+    }
+
+    /**
+     * @return array<string, string> issue_on => label
+     */
+    public static function issueMoments(): array
+    {
+        return [
+            'payment' => _t(self::class . '.ISSUE_ON_PAYMENT', 'When the payment is received'),
+            'dispatch' => _t(self::class . '.ISSUE_ON_DISPATCH', 'When the order is sent'),
+            'manual' => _t(self::class . '.ISSUE_ON_MANUAL', 'Only by hand'),
+        ];
+    }
+
+    /**
      * Whether silvershop-suite/store-profile is installed (its SiteConfig extension is present).
      */
     private function usesStoreProfile(): bool
@@ -143,19 +203,83 @@ class InvoiceSettingsExtension extends Extension
     }
 
     /**
-     * Seller name: the central store profile when installed, else our own field, else the site title.
+     * The name of the seller as a document prints it first: the legal name. From the central store profile when installed
+     * (its legal name, else its shop name), else our own field, else the site title.
+     *
+     * Since version 1.4 the legal name comes first: an invoice needs it (article 226(5) of Directive 2006/112/EC), a trade
+     * name only counts when it is registered. {@link InvoiceTradingName()} gives the shop name next to it.
      */
     public function InvoiceSellerNameOrDefault(): string
     {
         $owner = $this->getOwner();
         if ($this->usesStoreProfile()) {
-            $name = (string) $owner->StoreProfileName();
+            $name = (string) ($owner->getField('LegalName') ?: $owner->StoreProfileName());
             if ($name !== '') {
                 return $name;
             }
         }
 
         return (string) ($owner->InvoiceSellerName ?: $owner->Title);
+    }
+
+    /**
+     * The legal name only, without the site title: empty when it isn't filled in.
+     */
+    public function InvoiceSellerLegalName(): string
+    {
+        $owner = $this->getOwner();
+
+        return trim((string) ($this->usesStoreProfile() ? $owner->getField('LegalName') : $owner->InvoiceSellerName));
+    }
+
+    /**
+     * The shop name, when it is not the legal name: a document prints it as "trading as". Empty otherwise.
+     */
+    public function InvoiceTradingName(): string
+    {
+        $owner = $this->getOwner();
+        if (!$this->usesStoreProfile()) {
+            return '';
+        }
+        $legal = trim((string) $owner->getField('LegalName'));
+        $shop = trim((string) $owner->getField('ShopName'));
+
+        return $legal !== '' && $shop !== '' && mb_strtolower($shop) !== mb_strtolower($legal) ? $shop : '';
+    }
+
+    public function InvoiceSellerHasAddress(): bool
+    {
+        $owner = $this->getOwner();
+        if ($this->usesStoreProfile() && call_user_func([$owner, 'hasStoreAddress'])) {
+            return true;
+        }
+
+        return trim((string) $owner->InvoiceSellerAddress) !== '';
+    }
+
+    /**
+     * The registration number at the chamber of commerce (KVK, KBO, HRB): from the store profile when it has one, else our own.
+     */
+    public function InvoiceRegistrationNumberOrDefault(): string
+    {
+        $owner = $this->getOwner();
+        $own = (string) ($this->usesStoreProfile() && $owner->hasField('RegistrationNumber') ? $owner->getField('RegistrationNumber') : '');
+
+        return trim($own) !== '' ? trim($own) : trim((string) $owner->InvoiceRegistrationNumber);
+    }
+
+    /**
+     * Its label on a document: of the country profile ("KVK" in the Netherlands), else of the store profile, else "Reg.".
+     */
+    public function InvoiceRegistrationLabel(): string
+    {
+        $owner = $this->getOwner();
+        $label = (string) CountryProfile::current()->get('registration_label', '');
+        if ($label === '' && $this->usesStoreProfile() && $owner->hasMethod('StoreRegistrationLabel')) {
+            $label = (string) call_user_func([$owner, 'StoreRegistrationLabel'], true);
+        }
+
+        return $label !== '' ? $label : _t('SilverShop\\Invoicing\\Document.REG', 'Reg.');
     }
 
     /**
@@ -231,6 +355,20 @@ class InvoiceSettingsExtension extends Extension
     public function InvoicePaymentTextHTML(): DBHTMLText
     {
         return $this->multilineToHtml((string) $this->getOwner()->InvoicePaymentText);
+    }
+
+    /**
+     * @return array<string, string> ISO code => name
+     */
+    private static function countries(): array
+    {
+        $options = [];
+        foreach (i18n::getData()->getCountries() as $code => $name) {
+            $options[strtoupper((string) $code)] = (string) $name;
+        }
+        asort($options);
+
+        return $options;
     }
 
     private function multilineToHtml(string $text): DBHTMLText
