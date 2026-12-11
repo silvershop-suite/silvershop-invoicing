@@ -38,6 +38,10 @@ class CreditMemoAdmin extends ModelAdmin
             $grid->setConfig($config);
             // Extension point: adjust the credit-memo grid (columns, buttons, config).
             $this->extend('updateDocumentsGridField', $grid);
+
+            foreach (array_filter([FreezeDocumentsTask::notice($this->modelClass), ShopCreditMemo::notice()]) as $notice) {
+                $form->Fields()->insertBefore($grid->getName(), $notice);
+            }
         }
 
         return $form;

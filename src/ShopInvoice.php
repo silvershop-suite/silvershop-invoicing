@@ -4,20 +4,30 @@ namespace SilverShop\Invoicing;
 
 use SilverShop\Model\Order;
 use SilverShop\ORM\FieldType\ShopCurrency;
+use SilverStripe\Core\Validation\ValidationException;
 use SilverStripe\Omnipay\Model\Payment;
 use SilverStripe\ORM\DataObject;
 use SilverStripe\ORM\DB;
+use SilverStripe\ORM\FieldType\DBDatetime;
+use SilverStripe\SiteConfig\SiteConfig;
 
 /**
  * An immutable financial document issued against an order: a numbered snapshot of the order's items
  * and adjustments (discount / tax / shipping) at the moment of capture. Never changed once issued.
  *
  * @property string $Number
+ * @property ?string $Issued
  * @property float  $Total
  * @property ?string $Currency
+ * @property ?string $PaymentStatus
+ * @property float  $AmountPaid
+ * @property float  $AmountDue
+ * @property ?string $PayBy
  * @method   Order   Order()
  * @method   Payment Payment()
  * @method   \SilverStripe\ORM\HasManyList<ShopInvoiceLine> Lines()
+ * @property int    $OrderID
+ * @property int    $PaymentID
  */
 class ShopInvoice extends DataObject
 {
@@ -34,6 +44,11 @@ class ShopInvoice extends DataObject
         'CustomerNote' => 'Text',
         'EmailSent' => 'Datetime',
         'Locale' => 'Varchar(10)', // locale the document was issued/rendered in (frozen with its lines)
+        // What was paid when it was issued, see DocumentPayment. NULL for an invoice from before 1.3.
+        'PaymentStatus' => 'Varchar(20)',
+        'AmountPaid' => ShopCurrency::class,
+        'AmountDue' => ShopCurrency::class,
+        'PayBy' => 'Date',
     ];
 
     // New invoices start as an editable draft (CMS "Create invoice"); the auto/service paths set Issued.
@@ -49,7 +64,11 @@ class ShopInvoice extends DataObject
         'Comments' => ShopDocumentComment::class . '.Document',
     ];
 
-    private static array $cascade_deletes = ['Lines'];
+    private static array $belongs_to = [
+        'Frozen' => FrozenDocument::class . '.Document',
+    ];
+
+    private static array $cascade_deletes = ['Lines', 'Frozen'];
 
     private static string $default_sort = '"Number" ASC';
 
@@ -60,6 +79,7 @@ class ShopInvoice extends DataObject
         'Order.Reference' => 'Order',
         'Order.Name' => 'Customer',
         'Total.Nice' => 'Total',
+        'PaymentNow' => 'Payment',
         'EmailSent.Nice' => 'Emailed',
     ];
 
@@ -74,6 +94,7 @@ class ShopInvoice extends DataObject
             'Order.Reference' => _t(self::class . '.col_Order', 'Order'),
             'Order.Name' => _t(self::class . '.col_Customer', 'Customer'),
             'Total.Nice' => _t(self::class . '.col_Total', 'Total'),
+            'PaymentNow' => _t(self::class . '.col_Payment', 'Payment'),
             'EmailSent.Nice' => _t(self::class . '.col_Emailed', 'Emailed'),
         ];
     }
@@ -91,12 +112,6 @@ class ShopInvoice extends DataObject
      */
     private static bool $auto_invoice_on_capture = true;
 
-    /**
-     * Set by InvoiceService (which snapshots its own lines) to suppress the auto-snapshot below. A draft
-     * created through the CMS "Create invoice" add form has no lines yet, so it snapshots on first save.
-     */
-    public bool $skipLineSnapshot = false;
-
     protected function onAfterWrite(): void
     {
         parent::onAfterWrite();
@@ -113,43 +128,114 @@ class ShopInvoice extends DataObject
 
         // Carry the order currency + resolved locale onto the draft (raw update — avoids re-entering
         // onAfterWrite). The locale freezes the language its snapshotted lines are written in.
-        $locale = self::resolveDocumentLocale($order);
-        if (!$this->Currency || !$this->Locale) {
-            $this->Currency = $this->Currency ?: $order->Currency();
-            $this->Locale = $this->Locale ?: $locale;
-            DB::prepared_query(
-                'UPDATE "SilverShop_Invoice" SET "Currency" = ?, "Locale" = ? WHERE "ID" = ?',
-                [(string) $this->Currency, (string) $this->Locale, $this->ID]
-            );
-        }
+        $this->Currency = $this->Currency ?: $order->Currency();
+        $this->Locale = $this->Locale ?: self::resolveDocumentLocale($order);
+        $lines = self::withLocale(
+            (string) $this->Locale,
+            fn (): array => OpenLines::toInvoice($order, null, true, $this)->take(withVat: $this->hasVatSummary())
+        );
+        $this->writeLines($lines);
+        $this->Total = self::sumOf($lines);
+        DB::prepared_query(
+            'UPDATE "SilverShop_Invoice" SET "Currency" = ?, "Locale" = ?, "Total" = ? WHERE "ID" = ?',
+            [(string) $this->Currency, (string) $this->Locale, $this->Total, $this->ID]
+        );
+    }
 
-        $remaining = InvoiceService::remainingQuantities($order);
-        if (!$remaining) {
+    /**
+     * What this draft can have: what isn't on the other invoices of the order, also not on their drafts.
+     */
+    public function openLines(): ?OpenLines
+    {
+        $order = $this->Order();
+
+        return $order->exists() ? OpenLines::toInvoice($order, null, true, $this) : null;
+    }
+
+    /**
+     * Not when the customer has to pay the VAT (silvershop-suite/vat-compliance).
+     */
+    protected function hasVatSummary(): bool
+    {
+        $order = $this->Order();
+
+        return !$order->exists() || !$order->ReverseCharge;
+    }
+
+    /**
+     * The rule for everything that makes an invoice: all invoices of an order, minus its credit memos, are never more than the
+     * order. A shop owes the VAT on what it invoices, also when that was a mistake.
+     */
+    protected function checkTotal(): void
+    {
+        $order = $this->Order();
+        if (!$order->exists()) {
             return;
         }
 
-        self::withLocale((string) $this->Locale, function () use ($order, $remaining) {
-            $sort = DocumentLineSnapshotter::snapshotItems($order, ShopInvoiceLine::class, 'InvoiceID', $this->ID, $remaining);
-            $sort = DocumentLineSnapshotter::snapshotModifiers($order, ShopInvoiceLine::class, 'InvoiceID', $this->ID, $sort);
-            DocumentLineSnapshotter::snapshotTaxSummary(ShopInvoiceLine::class, 'InvoiceID', $this->ID, $sort, $order);
-        });
+        $total = Amount::round($this->Total);
+        $room = max(0.0, (new OrderBalance(OrderLock::fresh($order)))->room());
+        if (Amount::cents($total) > Amount::cents($room)) {
+            throw ValidationException::create(_t(
+                'SilverShop\\Invoicing\\Document.TOO_MUCH',
+                'This invoice is {total}, but only {left} of the order is not invoiced yet. Lower the quantities or delete the '
+                . 'draft. If something was taken off the order after it was invoiced, make a credit memo for that first.',
+                ['total' => Amount::nice($total), 'left' => Amount::nice($room)]
+            ));
+        }
+        if ($total < 0) {
+            throw ValidationException::create(_t(
+                'SilverShop\\Invoicing\\Document.BELOW_ZERO',
+                'An invoice can\'t be below zero. Make a credit memo for what the customer gets back.'
+            ));
+        }
     }
 
     /**
      * Render the invoice through the theme cascade so a project can override
-     * templates/SilverShop/Invoicing/Invoice.ss in app/ or its theme.
+     * templates/SilverShop/Invoicing/Invoice.ss in app/ or its theme. Once issued: the page as it was then.
      */
     public function forTemplate(): string
     {
         return $this->renderInDocumentLocale('SilverShop/Invoicing/Invoice');
     }
 
+    protected function currentState(): DocumentPayment
+    {
+        return DocumentPayment::ofInvoice($this);
+    }
+
+    protected function recordPayment(): void
+    {
+        $payment = $this->currentState();
+        $this->PaymentStatus = $payment->status;
+        $this->AmountPaid = $payment->paid;
+        $this->AmountDue = $payment->due;
+        $this->PayBy = $payment->due > 0 ? $this->payBy() : null;
+    }
+
     /**
-     * An issued invoice that has not already been credited can be cancelled (via a reversing credit memo).
+     * The last day to pay (Y-m-d): as it was recorded, or for a draft with the shop's term from today.
+     */
+    protected function payBy(): ?string
+    {
+        if ($this->Number) {
+            return $this->getField('PayBy') ?: null;
+        }
+
+        $days = (int) SiteConfig::current_site_config()->InvoicePaymentDays;
+
+        return $days > 0
+            ? date('Y-m-d', strtotime('+' . $days . ' days', strtotime((string) ($this->Issued ?: DBDatetime::now()->getValue()))))
+            : null;
+    }
+
+    /**
+     * An issued invoice of which something is left can be cancelled (via a reversing credit memo).
      */
     public function canBeCancelled(): bool
     {
-        return $this->isIssued() && !ShopCreditMemo::get()->filter('InvoiceID', $this->ID)->exists();
+        return $this->isIssued() && !OrderBalance::ofInvoice($this)->isCancelled($this);
     }
 
     /**
@@ -163,5 +249,21 @@ class ShopInvoice extends DataObject
         }
 
         return _t(self::class . '.CANCEL_OK', 'Issued credit memo {number} cancelling this invoice.', ['number' => $memo->Number]);
+    }
+
+    /**
+     * cms-actions handler for the "Credit a part" button: a draft with everything that is left of the invoice. Staff lower the
+     * quantities and delete what the customer keeps.
+     */
+    public function doCreditPart($data = null, $form = null, $controller = null): string
+    {
+        $memo = CreditMemoService::draftForInvoice($this);
+
+        return $memo
+            ? _t(
+                self::class . '.CREDIT_PART_OK',
+                'There is a draft under Credit memos of this order. Change it there to what the customer returns, and issue it.'
+            )
+            : _t(self::class . '.CANCEL_FAIL', 'This invoice cannot be cancelled (already credited, or not issued).');
     }
 }

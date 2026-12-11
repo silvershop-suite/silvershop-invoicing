@@ -13,6 +13,10 @@
                                 <p><%t SilverShop\Invoicing\Document.EMAIL_DEAR "Dear {name}," name=$Order.Name %></p>
                                 <p><%t SilverShop\Invoicing\Document.EMAIL_INTRO "Please find your {label} {number} attached, for order {ref}." label=$Label number=$Document.Number ref=$Order.Reference %></p>
                                 <p><strong><%t SilverShop\Invoicing\Document.TOTAL "Total" %>:</strong> $Document.Total.Nice</p>
+                                <% if $Payment.Due %>
+                                    <p><strong><%t SilverShop\Invoicing\Document.TO_PAY "To pay" %>:</strong> $Payment.Due.Nice<% if $Payment.PayBy %><br /><%t SilverShop\Invoicing\Document.PAY_BY "Please pay by {date}." date=$Payment.PayBy.Nice %><% end_if %></p>
+                                    <% if $SiteConfig.InvoicePaymentText %><p>$SiteConfig.InvoicePaymentTextHTML</p><% end_if %>
+                                <% end_if %>
                                 <% if $SiteConfig.InvoiceFooterText %>
                                     <p class="silvershop-email__muted" style="font-size:12px;color:#888888;">$SiteConfig.InvoiceFooterTextHTML</p>
                                 <% end_if %>

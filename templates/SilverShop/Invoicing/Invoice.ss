@@ -1,16 +1,19 @@
 <%-- Default invoice document. Override by placing a file at the same path in your app or theme:
      app/templates/SilverShop/Invoicing/Invoice.ss (or themes/<theme>/templates/...).
-     Table-based layout so it renders identically in the browser and in dompdf (PDF). --%>
+     Table-based layout so it renders identically in the browser and in dompdf (PDF).
+     This is only used until an invoice is issued: the page is recorded then, so a change here is for new invoices.
+     $PrintedPayment is what was paid at that moment. --%>
 <!DOCTYPE html>
 <html lang="$DocumentLang">
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title><%t SilverShop\Invoicing\Document.INVOICE_TITLE "Invoice" %> $Number</title>
+    <% if not $IsFromBefore13 %><meta name="silvershop-page-label" content="<%t SilverShop\Invoicing\Document.INVOICE_TITLE "Invoice" %> $Number" /><% end_if %>
     <% include SilverShop\Invoicing\Includes\DocumentStyle %>
 </head>
 <body>
-<div class="doc">
+<div class="doc<% if not $IsFromBefore13 %> doc--all-letters<% end_if %>">
     <% if not $IsIssued %><div class="draft-banner"><%t SilverShop\Invoicing\Document.DRAFT_BANNER "DRAFT — not yet issued. This is a preview and has no number." %></div><% end_if %>
     <table class="head">
         <tr>
@@ -25,7 +28,7 @@
                 <div class="doc__title"><%t SilverShop\Invoicing\Document.INVOICE_TITLE "Invoice" %></div>
                 <p class="doc__ref"><% if $IsIssued %>$Number &middot; $Issued.Nice<% else %><%t SilverShop\Invoicing\Document.DRAFT "Draft" %><% end_if %></p>
                 <p class="doc__ref"><%t SilverShop\Invoicing\Document.ORDER "Order" %> $Order.Reference</p>
-                <% if $IsIssued %><span class="badge"><%t SilverShop\Invoicing\Document.PAID "Paid" %></span><% else %><span class="badge badge--draft"><%t SilverShop\Invoicing\Document.DRAFT "Draft" %></span><% end_if %>
+                <% if $IsIssued %><span class="badge">$PrintedPayment.Label</span><% else %><span class="badge badge--draft"><%t SilverShop\Invoicing\Document.DRAFT "Draft" %></span><% end_if %>
             </td>
         </tr>
     </table>
@@ -45,7 +48,7 @@
         </tr>
     </table>
 
-    <table class="lines">
+    <table class="lines<% if $HasLineTexts %> lines--detailed<% end_if %>">
         <thead>
             <tr>
                 <th class="desc"><%t SilverShop\Invoicing\Document.DESCRIPTION "Description" %></th>
@@ -57,8 +60,8 @@
         <tbody>
             <% loop $ItemLines %>
                 <tr>
-                    <td class="desc">$Title<% if $SKU %><span class="sku"><%t SilverShop\Invoicing\Document.SKU "SKU" %> $SKU</span><% end_if %></td>
-                    <td class="num">$Quantity</td>
+                    <td class="desc">$Title<% if $Details %><div class="details">$Details</div><% end_if %><% if $SKU %><span class="sku"><%t SilverShop\Invoicing\Document.SKU "SKU" %> $SKU</span><% end_if %></td>
+                    <td class="num"><% if $QuantityText %>$QuantityText<% else %>$Quantity<% end_if %></td>
                     <td class="num">$UnitAmount.Nice</td>
                     <td class="num">$Amount.Nice</td>
                 </tr>
@@ -76,13 +79,27 @@
                         <tr><td>$Title</td><td class="num">$Amount.Nice</td></tr>
                     <% end_loop %>
                     <tr class="grand"><td><%t SilverShop\Invoicing\Document.TOTAL "Total" %></td><td class="num">$Total.Nice</td></tr>
-                    <% loop $TaxLines %>
+                    <% if $PrintedPayment.Due %>
+                        <% if $PrintedPayment.Paid %><tr><td><%t SilverShop\Invoicing\Document.ALREADY_PAID "Already paid" %></td><td class="num">$PrintedPayment.Paid.Nice</td></tr><% end_if %>
+                        <tr class="due"><td><%t SilverShop\Invoicing\Document.TO_PAY "To pay" %></td><td class="num">$PrintedPayment.Due.Nice</td></tr>
+                    <% end_if %>
+                    <% if not $VatTable %><% loop $TaxLines %>
                         <tr class="tax-memo"><td><%t SilverShop\Invoicing\Document.INCLUDES "Includes {title}" title=$Title %></td><td class="num">$Amount.Nice</td></tr>
-                    <% end_loop %>
+                    <% end_loop %><% end_if %>
                 </table>
             </td>
         </tr>
     </table>
+
+    <% include SilverShop\Invoicing\Includes\VatTable %>
+
+    <% if $PrintedPayment.IsApproved %><div class="doc__note"><%t SilverShop\Invoicing\Document.APPROVED_NOTE "Your payment has been approved. We collect the amount later, you don't have to do anything." %></div><% end_if %>
+    <% if $PrintedPayment.Due %><% if $PrintedPayment.PayBy || $SiteConfig.InvoicePaymentText %>
+        <div class="doc__note">
+            <% if $PrintedPayment.PayBy %><strong><%t SilverShop\Invoicing\Document.PAY_BY "Please pay by {date}." date=$PrintedPayment.PayBy.Nice %></strong><% end_if %>
+            <% if $SiteConfig.InvoicePaymentText %><div>$SiteConfig.InvoicePaymentTextHTML</div><% end_if %>
+        </div>
+    <% end_if %><% end_if %>
 
     <% if $ReverseCharge %><div class="doc__note doc__note--reverse-charge">$ReverseChargeNote</div><% end_if %>
 
@@ -91,7 +108,7 @@
     <table class="foot">
         <tr>
             <td><% if $SiteConfig.InvoiceFooterText %>$SiteConfig.InvoiceFooterTextHTML<% else %><%t SilverShop\Invoicing\Document.THANK_YOU "Thank you for your business." %><% end_if %></td>
-            <td class="foot__right"><% if $Payment %><%t SilverShop\Invoicing\Document.PAID_VIA "Paid via {gateway}" gateway=$Payment.Gateway %><% end_if %></td>
+            <td class="foot__right"><% if $PrintedPayment.Via %><%t SilverShop\Invoicing\Document.PAID_VIA "Paid via {gateway}" gateway=$PrintedPayment.Via %><% end_if %></td>
         </tr>
     </table>
 </div>

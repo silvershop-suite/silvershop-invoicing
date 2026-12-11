@@ -2,14 +2,16 @@
 
 namespace SilverShop\Invoicing;
 
+use Psr\Log\LoggerInterface;
 use SilverShop\Checkout\ShopEmailSender;
 use SilverStripe\Control\Email\Email;
+use SilverStripe\Core\Injector\Injector;
 use SilverStripe\ORM\FieldType\DBDatetime;
 use SilverStripe\Security\Member;
 use SilverStripe\SiteConfig\SiteConfig;
 
 /**
- * Emails a document (invoice / credit memo) to the order's customer with the PDF attached, then records
+ * Emails a document (invoice / credit memo) to the order's customer with its kept PDF attached, then records
  * the send time ({@link ShopInvoice::$EmailSent}) and logs a history comment. Never throws — a mail
  * failure returns false so it can't break invoice issuance.
  */
@@ -26,7 +28,7 @@ class DocumentEmailService
         }
 
         try {
-            $pdf = PdfRenderer::pdf((string) $document->forTemplate());
+            $pdf = $document->PdfData();
 
             $sender = new self();
 
@@ -40,10 +42,17 @@ class DocumentEmailService
                 'Document' => $document,
                 'Order' => $order,
                 'Label' => self::labelFor($document),
+                // As it is now: the PDF has what it was when the document was issued.
+                'Payment' => $document->CurrentPayment(),
             ]);
-            $email->addAttachmentFromData($pdf, $document->Number . '.pdf', 'application/pdf');
+            $email->addAttachmentFromData($pdf, $document->PdfFileName(), 'application/pdf');
             $email->send();
         } catch (\Throwable $e) {
+            Injector::inst()->get(LoggerInterface::class)->error(
+                sprintf('Invoicing, %s: The email could not be sent', $document->Number),
+                ['exception' => $e]
+            );
+
             return false;
         }
 

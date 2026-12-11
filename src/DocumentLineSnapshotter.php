@@ -2,7 +2,9 @@
 
 namespace SilverShop\Invoicing;
 
+use SilverShop\Model\Modifiers\OrderModifier;
 use SilverShop\Model\Order;
+use SilverShop\Model\OrderItem;
 
 /**
  * Snapshots an order's item + adjustment lines into a document's line rows. Shared by invoices and
@@ -11,8 +13,8 @@ use SilverShop\Model\Order;
  * (Chargable +, Deductable −, Ignored skipped) — so any modifier module (discount / tax / shipping)
  * is captured uniformly.
  *
- * Split into snapshotItems() + snapshotModifiers() so partial invoices can snapshot a subset of item
- * quantities and add the modifiers only on the invoice that completes the order.
+ * These methods write the lines of a whole order. What is still left of an order or invoice is in {@link OpenLines}, which the
+ * services use.
  *
  * @param class-string $lineClass a ShopInvoiceLine / ShopCreditMemoLine
  * @param string $parentField the has_one field linking the line to its document (e.g. "InvoiceID")
@@ -54,21 +56,8 @@ class DocumentLineSnapshotter
                 continue;
             }
 
-            $buyable = $item->hasMethod('Buyable') ? $item->Buyable() : null;
-            $unit = (float) $item->UnitPrice();
-
-            $line = $lineClass::create();
+            $line = self::itemLine($item, $lineClass, $qty);
             $line->$parentField = $parentId;
-            $line->Kind = 'Item';
-            $line->Title = $item->getTableTitle();
-            $line->SKU = $buyable && $buyable->InternalItemID ? (string) $buyable->InternalItemID : '';
-            $line->Quantity = $qty;
-            $line->UnitAmount = $unit;
-            $line->Amount = $unit * $qty;
-            // Per-product VAT rate for the tax summary: the buyable may expose getTaxRate() (e.g. 0.09
-            // food / 0.21 goods). hasMethod() so an extension-provided rate is honoured. 0 = untaxed.
-            $line->TaxRate = $buyable && $buyable->hasMethod('getTaxRate') ? (float) $buyable->getTaxRate() : 0.0;
-            $line->OrderItemID = $item->ID;
             $line->Sort = ++$sort;
             // Extension point: enrich the item line from its source OrderItem before it is frozen.
             $line->extend('updateSnapshotLine', $item, $order);
@@ -91,29 +80,12 @@ class DocumentLineSnapshotter
         int $sort = 0
     ): int {
         foreach ($order->Modifiers()->sort('Sort') as $modifier) {
-            if ($modifier->Type === 'Ignored') {
-                continue; // e.g. the SubTotal marker (item lines carry it) or inclusive tax (see below)
-            }
-
-            // Respect each modifier's own visibility contract — a discount/tax/shipping modifier that
-            // has no effect hides itself (e.g. OrderDiscountModifier::ShowInTable() = Amount > 0), just as
-            // SilverShop's cart/order templates gate on <% if $ShowInTable %>. Avoids "$0.00 Discount" rows.
-            if ($modifier->hasMethod('ShowInTable') && !$modifier->ShowInTable()) {
+            if (!self::isOnDocument($modifier)) {
                 continue;
             }
 
-            $amount = (float) $modifier->Amount;
-            if ($modifier->Type === 'Deductable') {
-                $amount = -$amount;
-            }
-
-            $line = $lineClass::create();
+            $line = self::modifierLine($modifier, $lineClass);
             $line->$parentField = $parentId;
-            $line->Kind = 'Modifier';
-            $line->Title = $modifier->getTableTitle();
-            $line->Quantity = 1;
-            $line->Amount = $amount;
-            $line->OrderModifierID = $modifier->ID;
             $line->Sort = ++$sort;
             // Extension point: enrich the modifier line from its source OrderModifier.
             $line->extend('updateSnapshotLine', $modifier, $order);
@@ -124,14 +96,9 @@ class DocumentLineSnapshotter
     }
 
     /**
-     * VAT summary: one informational Tax line per rate, computed from the document's own item lines
-     * (each carrying its per-product TaxRate). Prices are treated as VAT-inclusive, so the tax is
-     * extracted (base − base/(1+rate)) and the Tax lines never change the total. An order-level discount
-     * reduces the taxable base, apportioned across items in proportion to value — matching how
-     * SilverShop's FlatTax handles per-item rates. No item rate → no tax lines.
-     *
-     * Reads the lines already written for this document, so it must run after snapshotItems() (and
-     * snapshotModifiers(), so discounts are present).
+     * VAT summary: one informational Tax line per rate, computed from the document's own lines, see {@link DocumentVat}. They
+     * never change the total. Reads the lines already written for this document, so it must run after snapshotItems() and
+     * snapshotModifiers().
      *
      * @param class-string $lineClass
      * @return int the last Sort index used
@@ -149,67 +116,98 @@ class DocumentLineSnapshotter
             return $sort;
         }
 
-        $lines = $lineClass::get()->filter($parentField, $parentId);
-        $itemLines = $lines->filter('Kind', 'Item');
-        $itemGross = (float) $itemLines->sum('Amount');
-        if ($itemGross <= 0) {
-            return $sort;
-        }
-
-        // Order-level discount = the negative (Deductable) modifier lines.
-        $discount = 0.0;
-        foreach ($lines->filter('Kind', 'Modifier') as $modifierLine) {
-            $amount = (float) $modifierLine->Amount;
-            if ($amount < 0) {
-                $discount += -$amount;
-            }
-        }
-
-        // Discounted taxable base grouped by rate.
-        $baseByRate = [];
-        foreach ($itemLines as $itemLine) {
-            $rate = (float) $itemLine->TaxRate;
-            if ($rate <= 0) {
-                continue;
-            }
-            $gross = (float) $itemLine->Amount;
-            $taxable = $gross - ($gross / $itemGross) * $discount;
-            $key = number_format($rate, 4, '.', '');
-            $baseByRate[$key] = ($baseByRate[$key] ?? 0.0) + $taxable;
-        }
-
-        // Taxed modifier lines (e.g. shipping given a rate by silvershop-suite/vat-compliance) join the base at their
-        // own rate. Order discounts apply to items, so shipping is added at its full amount (not re-apportioned here).
-        foreach ($lines->filter('Kind', 'Modifier') as $modifierLine) {
-            $rate = (float) $modifierLine->TaxRate;
-            $gross = (float) $modifierLine->Amount;
-            if ($rate <= 0 || $gross <= 0) {
-                continue;
-            }
-            $key = number_format($rate, 4, '.', '');
-            $baseByRate[$key] = ($baseByRate[$key] ?? 0.0) + $gross;
-        }
-        ksort($baseByRate, SORT_NUMERIC);
-
-        foreach ($baseByRate as $key => $base) {
-            $rate = (float) $key;
-            $vat = $base - round($base / (1 + $rate), 2);
-            if (abs($vat) < 0.005) {
-                continue;
-            }
-            $pct = rtrim(rtrim(number_format($rate * 100, 2, '.', ''), '0'), '.');
-
-            $line = $lineClass::create();
+        foreach (self::taxLines($lineClass::get()->filter($parentField, $parentId)->toArray(), $lineClass) as $line) {
             $line->$parentField = $parentId;
-            $line->Kind = 'Tax';
-            $line->TaxRate = $rate;
-            $line->Title = _t('SilverShop\\Invoicing\\Tax.LINE', 'VAT {pct}%', ['pct' => $pct]);
-            $line->Quantity = 1;
-            $line->Amount = $vat;
             $line->Sort = ++$sort;
             $line->write();
         }
 
         return $sort;
+    }
+
+    /**
+     * The lines of the VAT summary, not saved.
+     *
+     * @param array<ShopInvoiceLine|ShopCreditMemoLine> $lines of the document
+     * @param class-string $lineClass
+     * @return list<ShopInvoiceLine|ShopCreditMemoLine>
+     */
+    public static function taxLines(array $lines, string $lineClass): array
+    {
+        $out = [];
+        foreach (DocumentVat::perRate($lines) as $rate => [, $vat]) {
+            if ((float) $rate <= 0 || Amount::cents($vat) === 0) {
+                continue;
+            }
+            $line = $lineClass::create();
+            $line->Kind = 'Tax';
+            $line->TaxRate = (float) $rate;
+            $line->Title = DocumentVat::label((float) $rate);
+            $line->Quantity = 1;
+            $line->Amount = $vat;
+            $out[] = $line;
+        }
+
+        return $out;
+    }
+
+    /**
+     * A product line, not saved.
+     *
+     * @param class-string $lineClass
+     */
+    public static function itemLine(OrderItem $item, string $lineClass, float $quantity): ShopInvoiceLine|ShopCreditMemoLine
+    {
+        $buyable = $item->hasMethod('Buyable') ? $item->Buyable() : null;
+        $unit = (float) $item->UnitPrice();
+
+        $line = $lineClass::create();
+        $line->Kind = 'Item';
+        $line->Title = $item->getTableTitle();
+        $line->SKU = $buyable && $buyable->InternalItemID ? (string) $buyable->InternalItemID : '';
+        $line->Quantity = $quantity;
+        $line->ExactQuantity = $quantity;
+        $line->Details = DocumentLineText::details($item);
+        $line->QuantityText = DocumentLineText::quantity($quantity, $item);
+        $line->UnitAmount = $unit;
+        $line->Amount = Amount::round($unit * $quantity);
+        // Per-product VAT rate for the tax summary: the buyable may expose getTaxRate() (e.g. 0.09
+        // food / 0.21 goods). hasMethod() so an extension-provided rate is honoured. 0 = untaxed.
+        $line->TaxRate = $buyable && $buyable->hasMethod('getTaxRate') ? (float) $buyable->getTaxRate() : 0.0;
+        $line->OrderItemID = $item->ID;
+
+        return $line;
+    }
+
+    /**
+     * An adjustment line, not saved.
+     *
+     * @param class-string $lineClass
+     */
+    public static function modifierLine(OrderModifier $modifier, string $lineClass): ShopInvoiceLine|ShopCreditMemoLine
+    {
+        $line = $lineClass::create();
+        $line->Kind = 'Modifier';
+        $line->Title = $modifier->getTableTitle();
+        $line->Quantity = 1;
+        $line->Amount = self::signedAmount($modifier);
+        $line->OrderModifierID = $modifier->ID;
+
+        return $line;
+    }
+
+    public static function signedAmount(OrderModifier $modifier): float
+    {
+        return Amount::round($modifier->Type === 'Deductable' ? -(float) $modifier->Amount : (float) $modifier->Amount);
+    }
+
+    /**
+     * Not one that doesn't count for the total (the SubTotal marker, tax that is in the prices). And each modifier decides
+     * itself whether it is shown: a discount or tax without effect hides itself (OrderDiscountModifier::ShowInTable() is
+     * Amount > 0), just as in SilverShop's cart and order templates. That avoids "$0.00 Discount" rows.
+     */
+    public static function isOnDocument(OrderModifier $modifier): bool
+    {
+        return $modifier->Type !== 'Ignored' && (!$modifier->hasMethod('ShowInTable') || $modifier->ShowInTable());
     }
 }

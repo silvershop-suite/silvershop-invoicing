@@ -3,21 +3,32 @@
 namespace SilverShop\Invoicing;
 
 use SilverShop\Model\Order;
+use SilverStripe\Core\Validation\ValidationException;
 use SilverStripe\Omnipay\Model\Payment;
 use SilverStripe\ORM\DB;
 use SilverStripe\SiteConfig\SiteConfig;
+use Throwable;
 
 /**
- * Builds an immutable {@link ShopInvoice} (with its snapshot lines) from an order/payment.
+ * Makes {@link ShopInvoice}s from an order.
  *
  * Lines are module-agnostic: item lines come from Order->Items(); adjustment lines come from
  * Order->Modifiers() (discount / tax / shipping / any modifier module) via the generic OrderModifier
- * interface (Amount + Type + getTableTitle), so Σ lines == Order->Total() == the captured amount.
+ * interface (Amount + Type + getTableTitle), so Σ lines == Order->Total().
+ *
+ * The rule: all invoices of an order, minus its credit memos, are never more than the order. So every method here only
+ * invoices what isn't invoiced yet. See {@link OrderBalance} and {@link OpenLines}.
  */
 class InvoiceService
 {
     /**
      * Create (or return the existing) invoice for a captured payment. Idempotent per payment.
+     *
+     * There is one invoice for the sale: the first payment gives an invoice for all that isn't invoiced yet, and later
+     * payments are counted on it. So a payment for something that is invoiced gives no new invoice, but the one it is for.
+     *
+     * A draft that is there becomes the invoice: staff made it for this, and it can have a note. It stays a draft when it no
+     * longer fits the order.
      */
     public static function invoiceForPayment(Payment $payment): ?ShopInvoice
     {
@@ -26,67 +37,109 @@ class InvoiceService
             return null;
         }
 
-        if ($existing = ShopInvoice::get()->filter('PaymentID', $payment->ID)->first()) {
-            return $existing;
-        }
-
-        return self::invoiceForOrder($order, $payment);
-    }
-
-    public static function invoiceForOrder(Order $order, ?Payment $payment = null): ShopInvoice
-    {
-        $invoice = null;
-
-        // One transaction: the number is reserved during write(); if the snapshot fails and rolls
-        // back, the reserved number is released rather than leaving a gap in the series.
-        $locale = ShopInvoice::resolveDocumentLocale($order);
-
-        DB::get_conn()->withTransaction(function () use (&$invoice, $order, $payment, $locale) {
-            $invoice = ShopInvoice::create();
-            $invoice->skipLineSnapshot = true;
-            $invoice->Status = 'Issued'; // auto/full invoice — finalised immediately
-            $invoice->OrderID = $order->ID;
-            if ($payment) {
-                $invoice->PaymentID = $payment->ID;
+        self::giveReference($order);
+        $made = [];
+        $invoice = OrderLock::run($order->ID, static function () use ($order, $payment, &$made): ?ShopInvoice {
+            $existing = ShopInvoice::get()->filter(['PaymentID' => $payment->ID, 'Status' => 'Issued'])->first();
+            if ($existing) {
+                return $existing;
             }
-            $invoice->Total = (float) $order->Total();
-            $invoice->Currency = $order->Currency();
-            $invoice->Locale = $locale;
-            // Extension point: adjust the invoice from its order/payment before it is written & frozen.
-            $invoice->extend('updateDocumentFromOrder', $order, $payment);
-            $invoice->write();
 
-            // Snapshot line/modifier/tax titles in the document's locale (frozen with the document).
-            ShopInvoice::withLocale($locale, function () use ($order, $invoice) {
-                DocumentLineSnapshotter::snapshot($order, ShopInvoiceLine::class, 'InvoiceID', $invoice->ID);
-            });
+            $order = OrderLock::fresh($order);
+            // Own code can ask for the invoice before the money is there.
+            $expected = $payment->Status === 'Captured' ? 0.0 : (float) $payment->getAmount();
+            $isCovered = static function () use ($order, $expected): bool {
+                $balance = new OrderBalance($order);
+
+                return $balance->isInvoiced()
+                    && ($balance->room() <= 0 || Amount::cents($balance->paid() + $expected) <= Amount::cents($balance->invoiced()));
+            };
+
+            foreach (ShopInvoice::get()->filter(['OrderID' => $order->ID, 'Status' => 'Draft'])->sort('ID') as $draft) {
+                if (!$isCovered() && self::issueDraft($draft, $payment)) {
+                    $made[] = $draft;
+                }
+            }
+            if (!$isCovered()) {
+                $rest = self::make($order, null, $payment, true, false);
+                $made = [...$made, ...array_filter([$rest])];
+            }
+
+            return end($made) ?: (new OrderBalance($order))->invoiceOf($payment);
         });
-
-        // Reference this document from its ledger posting entry (no-op without silvershop-suite/ledger).
-        if ($invoice) {
-            LedgerDocumentLink::linkDocument($invoice);
-        }
-
-        // Optionally email the customer once the invoice is fully committed (opt-in via SiteConfig).
-        if ($invoice && SiteConfig::current_site_config()->InvoiceEmailOnIssue) {
-            DocumentEmailService::send($invoice);
+        self::finish($made);
+        if ($invoice && !$made) {
+            LedgerDocumentLink::linkPayment($payment, $invoice);
         }
 
         return $invoice;
     }
 
     /**
-     * Quantity of each order item already invoiced across all of the order's invoices.
+     * Invoices everything of the order that isn't on an issued invoice. Returns the last invoice when that is nothing.
+     */
+    public static function invoiceForOrder(Order $order, ?Payment $payment = null): ShopInvoice
+    {
+        self::giveReference($order);
+        $made = [];
+        $invoice = OrderLock::run($order->ID, static function () use ($order, $payment, &$made): ShopInvoice {
+            $order = OrderLock::fresh($order);
+            $balance = new OrderBalance($order);
+            $invoice = $balance->isInvoiced() && $balance->room() <= 0 ? null : self::make($order, null, $payment, true, false);
+            $made = array_filter([$invoice]);
+            $invoices = $balance->invoices();
+
+            return $invoice ?? end($invoices);
+        });
+        self::finish($made);
+
+        return $invoice;
+    }
+
+    /**
+     * Core gives an order its reference when it is placed, which is just after the payment for which this invoice is made. The
+     * invoice prints it, so the order gets it now and keeps it. Only that column: saving a cart also changes its language.
+     *
+     * In a transaction of its own: another process can do the same for this order, and the first one counts.
+     */
+    private static function giveReference(Order $order): void
+    {
+        if (!$order->isInDB() || $order->getField('Reference')) {
+            return;
+        }
+
+        $connection = DB::get_conn();
+        $connection->transactionStart();
+        try {
+            $order->generateReference();
+            DB::prepared_query(
+                'UPDATE "SilverShop_Order" SET "Reference" = ? WHERE "ID" = ? AND ("Reference" IS NULL OR "Reference" = \'\')',
+                [$order->getField('Reference'), $order->ID]
+            );
+            $isFirst = DB::affected_rows() > 0;
+        } catch (Throwable $e) {
+            $connection->transactionRollback();
+            throw $e;
+        }
+        $isFirst ? $connection->transactionEnd() : $connection->transactionRollback();
+        if (!$isFirst) {
+            $order->Reference = DB::prepared_query('SELECT "Reference" FROM "SilverShop_Order" WHERE "ID" = ?', [$order->ID])->value();
+        }
+        $order->flushCache(false);
+    }
+
+    /**
+     * Quantity of each order item already invoiced across all of the order's invoices, drafts included. Without what was
+     * credited: that can be invoiced again.
      *
      * @return array<int,float> OrderItemID => quantity
      */
     public static function invoicedQuantities(Order $order): array
     {
+        $remaining = self::remainingQuantities($order);
         $out = [];
         foreach ($order->Items() as $item) {
-            $out[$item->ID] = (float) ShopInvoiceLine::get()
-                ->filter(['Invoice.OrderID' => $order->ID, 'OrderItemID' => $item->ID])
-                ->sum('Quantity');
+            $out[$item->ID] = round((float) $item->Quantity - ($remaining[$item->ID] ?? 0), 4);
         }
 
         return $out;
@@ -99,13 +152,9 @@ class InvoiceService
      */
     public static function remainingQuantities(Order $order): array
     {
-        $invoiced = self::invoicedQuantities($order);
         $out = [];
-        foreach ($order->Items() as $item) {
-            $remaining = (float) $item->Quantity - ($invoiced[$item->ID] ?? 0);
-            if ($remaining > 0.00001) {
-                $out[$item->ID] = $remaining;
-            }
+        foreach (OpenLines::toInvoice($order)->quantitiesByItem() as [$itemID, $quantity]) {
+            $out[$itemID] = $quantity;
         }
 
         return $out;
@@ -118,8 +167,9 @@ class InvoiceService
 
     /**
      * Create a partial invoice for the given quantities ([OrderItemID => qty]); each is clamped to what
-     * remains. The order's modifiers (tax / shipping / discount) are added on the invoice that completes
-     * the order, so Σ all invoices == Order->Total(). Returns null when nothing invoiceable was requested.
+     * remains. Shipping costs and such are added on the invoice that completes the order. A discount, and VAT that is added
+     * to the prices, are divided over the invoices in proportion, so Σ all invoices == Order->Total(). Returns null when
+     * nothing invoiceable was requested, or when it would be more than the order.
      *
      * @param array<int|string,float|int|string> $quantities
      */
@@ -129,85 +179,94 @@ class InvoiceService
         ?Payment $payment = null,
         bool $issue = false
     ): ?ShopInvoice {
-        $remaining = self::remainingQuantities($order);
-
-        $toInvoice = [];
-        foreach ($quantities as $itemID => $qty) {
-            $itemID = (int) $itemID;
-            $qty = (float) $qty;
-            if ($qty > 0 && isset($remaining[$itemID])) {
-                $toInvoice[$itemID] = min($qty, $remaining[$itemID]);
-            }
-        }
-        if (!$toInvoice) {
-            return null;
-        }
-
-        // Does this invoice finish the order? (every still-remaining item fully covered here)
-        $completing = true;
-        foreach ($remaining as $itemID => $rem) {
-            if ($rem - ($toInvoice[$itemID] ?? 0) > 0.00001) {
-                $completing = false;
-                break;
-            }
-        }
-
-        // Total must be set before write() (documents are immutable): selected items, plus modifiers
-        // only on the completing invoice.
-        $total = 0.0;
-        foreach ($order->Items() as $item) {
-            if (isset($toInvoice[$item->ID])) {
-                $total += (float) $item->UnitPrice() * $toInvoice[$item->ID];
-            }
-        }
-        if ($completing) {
-            foreach ($order->Modifiers() as $modifier) {
-                if ($modifier->Type === 'Ignored') {
-                    continue;
+        $invoice = OrderLock::run($order->ID, static function () use ($order, $quantities, $payment, $issue): ?ShopInvoice {
+            $order = OrderLock::fresh($order);
+            $toInvoice = [];
+            foreach (self::remainingQuantities($order) as $itemID => $left) {
+                $quantity = min($left, (float) ($quantities[$itemID] ?? 0));
+                if ($quantity > 0) {
+                    $toInvoice[$itemID] = $quantity;
                 }
-                $total += $modifier->Type === 'Deductable' ? -(float) $modifier->Amount : (float) $modifier->Amount;
             }
-        }
 
-        $locale = ShopInvoice::resolveDocumentLocale($order);
-
-        $invoice = null;
-        DB::get_conn()->withTransaction(function () use (&$invoice, $order, $payment, $toInvoice, $completing, $total, $issue, $locale) {
-            $invoice = ShopInvoice::create();
-            $invoice->skipLineSnapshot = true;
-            // Manual invoices start as an editable draft (no number yet); $issue finalises immediately.
-            $invoice->Status = $issue ? 'Issued' : 'Draft';
-            $invoice->OrderID = $order->ID;
-            if ($payment) {
-                $invoice->PaymentID = $payment->ID;
-            }
-            $invoice->Total = $total;
-            $invoice->Currency = $order->Currency();
-            $invoice->Locale = $locale;
-            $invoice->extend('updateDocumentFromOrder', $order, $payment);
-            $invoice->write();
-
-            ShopInvoice::withLocale($locale, function () use ($order, $invoice, $toInvoice, $completing) {
-                $sort = DocumentLineSnapshotter::snapshotItems(
-                    $order,
-                    ShopInvoiceLine::class,
-                    'InvoiceID',
-                    $invoice->ID,
-                    $toInvoice
-                );
-                if ($completing) {
-                    $sort = DocumentLineSnapshotter::snapshotModifiers($order, ShopInvoiceLine::class, 'InvoiceID', $invoice->ID, $sort);
-                }
-                // VAT summary on the invoiced items (after any discount lines are present).
-                DocumentLineSnapshotter::snapshotTaxSummary(ShopInvoiceLine::class, 'InvoiceID', $invoice->ID, $sort, $order);
-            });
+            return $toInvoice ? self::make($order, $toInvoice, $payment, $issue, true) : null;
         });
-
-        // Only issued invoices are emailed (a draft is not sent until finalised).
-        if ($invoice && $invoice->isIssued() && SiteConfig::current_site_config()->InvoiceEmailOnIssue) {
-            DocumentEmailService::send($invoice);
-        }
+        // A draft is not sent until finalised.
+        self::finish($invoice?->isIssued() ? [$invoice] : []);
 
         return $invoice;
+    }
+
+    /**
+     * @param ?array<int,float> $quantities null is everything that is left
+     * @param bool $withDrafts whether what is on a draft counts as invoiced
+     */
+    private static function make(
+        Order $order,
+        ?array $quantities,
+        ?Payment $payment,
+        bool $issue,
+        bool $withDrafts
+    ): ?ShopInvoice {
+        $locale = ShopInvoice::resolveDocumentLocale($order);
+
+        // Line, modifier and tax titles are in the document's locale (frozen with the document).
+        return ShopInvoice::withLocale($locale, static function () use ($order, $quantities, $payment, $issue, $withDrafts, $locale) {
+            $wanted = $quantities;
+            if ($quantities !== null) {
+                $wanted = [];
+                foreach ($quantities as $itemID => $quantity) {
+                    $wanted['item-' . $itemID] = $quantity;
+                }
+            }
+            $lines = OpenLines::toInvoice($order, $quantities, $withDrafts)->take($wanted, null, !$order->ReverseCharge);
+            $total = ShopInvoice::sumOf($lines);
+            $balance = new OrderBalance($order);
+            $isNothing = $balance->isInvoiced() && Amount::cents($total) <= 0;
+            if ($issue && ($isNothing || Amount::cents($total) > max(0, Amount::cents($balance->room())))) {
+                // Something was taken off the order after it was invoiced, so this would be too much. Staff have to make a
+                // credit memo for that first: see InvoicesToCheckReport.
+                return null;
+            }
+
+            return ShopInvoice::make([
+                'OrderID' => $order->ID,
+                'Currency' => $order->Currency(),
+                'Locale' => $locale,
+            ], $lines, $order, $payment, $issue);
+        });
+    }
+
+    private static function issueDraft(ShopInvoice $draft, Payment $payment): bool
+    {
+        if ((float) $draft->Total <= 0) {
+            return false;
+        }
+
+        try {
+            $draft->PaymentID = $draft->PaymentID ?: $payment->ID;
+            $draft->finalise();
+        } catch (ValidationException $e) {
+            // It no longer fits the order. Staff see why when they issue it.
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * What doesn't have to be in the transaction.
+     *
+     * @param array<ShopInvoice> $invoices
+     */
+    private static function finish(array $invoices): void
+    {
+        foreach ($invoices as $invoice) {
+            $invoice->afterIssue();
+            // Optionally email the customer once the invoice is fully committed (opt-in via SiteConfig).
+            if (SiteConfig::current_site_config()->InvoiceEmailOnIssue) {
+                DocumentEmailService::send($invoice);
+            }
+        }
     }
 }

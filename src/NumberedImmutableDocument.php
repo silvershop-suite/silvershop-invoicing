@@ -4,16 +4,25 @@ namespace SilverShop\Invoicing;
 
 use LeKoala\CmsActions\CustomAction;
 use LeKoala\CmsActions\CustomLink;
+use Psr\Log\LoggerInterface;
+use SilverShop\Model\Order;
 use SilverShop\ORM\FieldType\ShopCurrency;
+use SilverStripe\Admin\LeftAndMain;
 use SilverStripe\Control\Director;
 use SilverStripe\Core\Convert;
+use SilverStripe\Core\Injector\Injector;
 use SilverStripe\Core\Validation\ValidationException;
 use SilverStripe\Forms\GridField\GridField;
 use SilverStripe\Forms\GridField\GridFieldAddExistingAutocompleter;
 use SilverStripe\Forms\GridField\GridFieldAddNewButton;
+use SilverStripe\Forms\GridField\GridFieldDeleteAction;
 use SilverStripe\Forms\LiteralField;
 use SilverStripe\Forms\ReadonlyField;
+use SilverStripe\Model\ArrayData;
+use SilverStripe\Model\List\ArrayList;
+use SilverStripe\Omnipay\Model\Payment;
 use SilverStripe\ORM\DataObject;
+use SilverStripe\ORM\DB;
 use SilverStripe\ORM\FieldType\DBDatetime;
 use SilverStripe\ORM\FieldType\DBField;
 use SilverStripe\i18n\i18n;
@@ -21,6 +30,8 @@ use SilverStripe\Security\Member;
 use SilverStripe\Security\Permission;
 use SilverStripe\Security\Security;
 use SilverStripe\SiteConfig\SiteConfig;
+use SilverStripe\View\SSViewer;
+use Throwable;
 
 /**
  * Shared behaviour for immutable, sequentially-numbered financial documents (invoice, credit memo):
@@ -47,6 +58,17 @@ trait NumberedImmutableDocument
      */
     private static array $mutable_fields = ['EmailSent'];
 
+    /**
+     * Set by code that makes its own lines, such as the services. A draft that is made in the CMS has no lines yet, so it gets
+     * what is left to invoice when it is saved for the first time.
+     */
+    public bool $skipLineSnapshot = false;
+
+    /**
+     * While the page is made that will be recorded, forTemplate() has to make it instead of reading it.
+     */
+    private bool $isRecording = false;
+
     protected function onBeforeWrite(): void
     {
         // Assign the gap-free number + issue date only when the document becomes Issued — never for a
@@ -54,6 +76,11 @@ trait NumberedImmutableDocument
         if ($this->isIssued() && !$this->Number) {
             if (!$this->Issued) {
                 $this->Issued = DBDatetime::now()->getValue();
+            }
+            // Before the number, so that an error in it doesn't use one up.
+            $this->checkTotal();
+            if (!$this->PaymentStatus) {
+                $this->recordPayment();
             }
             $this->Number = $this->generateNumber();
         }
@@ -85,7 +112,42 @@ trait NumberedImmutableDocument
     }
 
     /**
+     * A new document with these lines. It starts as a draft, also when it is issued right away: a problem with a line then
+     * doesn't use up a number, and the total is always that of the lines.
+     *
+     * @param array<string, mixed> $fields
+     * @param list<ShopInvoiceLine|ShopCreditMemoLine> $lines not saved yet
+     */
+    public static function make(array $fields, array $lines, Order $order, ?Payment $payment, bool $issue): static
+    {
+        $document = static::create();
+        $document->skipLineSnapshot = true;
+        foreach (['Status' => 'Draft', 'PaymentID' => (int) $payment?->ID] + $fields as $field => $value) {
+            $document->$field = $value;
+        }
+        $total = self::sumOf($lines);
+        $document->Total = $total;
+        // Extension point: adjust the document from its order/payment before it is written & frozen.
+        $document->extend('updateDocumentFromOrder', $order, $payment);
+        if (Amount::cents($document->Total) !== Amount::cents($total)) {
+            $lines = self::withDifference($lines, (float) $document->Total - $total);
+        }
+        $document->Status = 'Draft';
+        $document->write();
+        $document->writeLines($lines);
+
+        if ($issue) {
+            $document->Status = 'Issued';
+            $document->write();
+        }
+
+        return $document;
+    }
+
+    /**
      * Finalise a draft: assign the gap-free number + issue date and freeze it. No-op if already issued.
+     *
+     * @throws ValidationException when the amounts aren't right, with a message for staff. It stays a draft then.
      */
     public function issue(): void
     {
@@ -93,8 +155,332 @@ trait NumberedImmutableDocument
             return;
         }
 
-        $this->Status = 'Issued';
-        $this->write();
+        $this->finalise();
+        $this->afterIssue();
+    }
+
+    /**
+     * Without afterIssue(), for code that has a transaction.
+     *
+     * @throws ValidationException
+     */
+    public function finalise(): void
+    {
+        try {
+            OrderLock::run((int) $this->OrderID, function (): void {
+                if ($this->isInDB() && static::get()->filter(['ID' => $this->ID, 'Status' => 'Issued'])->exists()) {
+                    throw ValidationException::create(
+                        _t('SilverShop\\Invoicing\\Document.ALREADY_ISSUED', 'This document is already issued.')
+                    );
+                }
+                $this->prepareToIssue();
+                $this->Status = 'Issued';
+                $this->write();
+            });
+        } catch (Throwable $e) {
+            foreach (['Status' => 'Draft', 'Number' => null, 'Issued' => null, 'PaymentStatus' => null] as $field => $value) {
+                $this->setField($field, $value);
+            }
+            throw $e;
+        }
+    }
+
+    /**
+     * What doesn't have to be in the transaction that issues it.
+     */
+    public function afterIssue(): void
+    {
+        // Reference this document from its ledger posting entry (no-op without silvershop-suite/ledger).
+        LedgerDocumentLink::linkDocument($this);
+        $this->freezeWhenIssued();
+    }
+
+    /**
+     * Staff can change the lines until it is issued, and the order can have changed since the draft was made.
+     */
+    protected function prepareToIssue(): void
+    {
+        $this->recalculate();
+        if (!$this->Lines()->exists()) {
+            throw ValidationException::create(_t(
+                'SilverShop\\Invoicing\\Document.NO_LINES',
+                'There is nothing on this document. Delete the draft.'
+            ));
+        }
+    }
+
+    /**
+     * For a draft: what follows from its products and costs. That is the discount, VAT that is a line of its own, the VAT
+     * summary and the total.
+     *
+     * @param bool $withOtherLines false for only the total
+     */
+    public function recalculate(bool $withOtherLines = true): void
+    {
+        if ($this->isIssued()) {
+            return;
+        }
+
+        $lines = $this->Lines()->exclude('Kind', 'Tax')->toArray();
+        if ($withOtherLines) {
+            $quantities = [];
+            $costs = [];
+            foreach ($lines as $line) {
+                if ($line->Kind === 'Item') {
+                    $quantities[$line->openKey()] = $line->exactQuantity();
+                } else {
+                    $costs[] = $line->openKey();
+                }
+            }
+            $following = array_filter(array_keys($quantities)) || array_filter($costs)
+                ? $this->openLines()?->followingAmounts($quantities, $costs) ?? []
+                : [];
+            $changed = [];
+            foreach ($lines as $line) {
+                $amount = $following[$line->openKey()] ?? null;
+                if ($amount !== null && Amount::cents($line->Amount) !== Amount::cents($amount)) {
+                    $line->Amount = $amount;
+                    $changed[] = $line;
+                }
+            }
+            $this->writeLines($changed, false);
+            $this->updateVatSummary($lines);
+        }
+
+        $total = self::sumOf($lines);
+        if (Amount::cents($this->Total) !== Amount::cents($total)) {
+            // Staff can delete the last line: that isn't a new draft that needs its lines.
+            $this->skipLineSnapshot = true;
+            $this->Total = $total;
+            $this->write();
+        }
+    }
+
+    private function updateVatSummary(array $lines): void
+    {
+        $old = $this->Lines()->filter('Kind', 'Tax')->sort(['TaxRate' => 'ASC', 'ID' => 'ASC'])->toArray();
+        $lineClass = $this->Lines()->dataClass();
+        $new = $this->hasVatSummary()
+            ? self::withLocale((string) $this->Locale, static fn (): array => DocumentLineSnapshotter::taxLines($lines, $lineClass))
+            : [];
+        $new = $this->withExactVat($new, self::sumOf($lines));
+        $amounts = static fn (array $each): array => array_map(
+            static fn ($line): array => [round((float) $line->TaxRate, 4), Amount::cents($line->Amount)],
+            $each
+        );
+        if ($amounts($old) === $amounts($new)) {
+            return;
+        }
+
+        foreach ($old as $line) {
+            DB::prepared_query(
+                sprintf('DELETE FROM "%s" WHERE "ID" = ?', static::getSchema()->tableName($lineClass)),
+                [$line->ID]
+            );
+        }
+        $this->writeLines($new, true, (int) $this->Lines()->max('Sort'));
+    }
+
+    /**
+     * @param list<ShopInvoiceLine|ShopCreditMemoLine> $vatLines
+     * @return list<ShopInvoiceLine|ShopCreditMemoLine>
+     */
+    protected function withExactVat(array $vatLines, float $total): array
+    {
+        return $vatLines;
+    }
+
+    /**
+     * @param array<ShopInvoiceLine|ShopCreditMemoLine> $lines
+     */
+    protected function writeLines(array $lines, bool $areNew = true, int $sort = 0): void
+    {
+        $parent = $this instanceof ShopInvoice ? 'InvoiceID' : 'CreditMemoID';
+        foreach ($areNew ? $lines : [] as $line) {
+            $line->$parent = $this->ID;
+            $line->Sort = ++$sort;
+        }
+        $this->Lines()->dataClass()::writeAll($lines);
+    }
+
+    /**
+     * Without the VAT summary, which is in the prices.
+     *
+     * @param array<ShopInvoiceLine|ShopCreditMemoLine> $lines
+     */
+    public static function sumOf(array $lines): float
+    {
+        $sum = 0.0;
+        foreach ($lines as $line) {
+            $sum += $line->Kind === 'Tax' ? 0.0 : (float) $line->Amount;
+        }
+
+        return Amount::round($sum);
+    }
+
+    /**
+     * For a module that changes the total: the lines still add up to it.
+     */
+    private static function withDifference(array $lines, float $difference): array
+    {
+        $lineClass = static::singleton()->Lines()->dataClass();
+        $others = array_values(array_filter($lines, static fn ($line): bool => $line->Kind !== 'Tax'));
+        $others[] = $lineClass::create([
+            'Kind' => 'Modifier',
+            'Title' => _t('SilverShop\\Invoicing\\Document.DIFFERENCE', 'Difference with the total'),
+            'Quantity' => 1,
+            'Amount' => Amount::round($difference),
+        ]);
+
+        return count($others) <= count($lines) ? [...$others, ...DocumentLineSnapshotter::taxLines($others, $lineClass)] : $others;
+    }
+
+    /**
+     * Records what the document looks like at this moment, once. From then on everybody gets that. Issuing does this; for a
+     * document from before version 1.3 it happens when it is opened, emailed or printed for the first time, or with
+     * {@link FreezeDocumentsTask}. Null for a draft.
+     */
+    public function freeze(bool $whenIssued = false): ?FrozenDocument
+    {
+        if (!$this->isIssued() || !$this->isInDB()) {
+            return null;
+        }
+
+        $frozen = FrozenDocument::of($this);
+        if ($frozen) {
+            return $frozen;
+        }
+
+        // As it is in the database, without what is only in this object.
+        $document = static::get()->byID($this->ID) ?? $this;
+        $document->isRecording = true;
+        try {
+            return FrozenDocument::record($document, (string) $document->forTemplate(), $whenIssued);
+        } finally {
+            $document->isRecording = false;
+        }
+    }
+
+    /**
+     * For the code that issues a document, after its lines are saved. Never throws, because the document itself is fine and
+     * this may be in the middle of a payment: what fails here is tried again when somebody opens the document.
+     */
+    public function freezeWhenIssued(): void
+    {
+        try {
+            $this->freeze(true);
+        } catch (Throwable $e) {
+            Injector::inst()->get(LoggerInterface::class)->error(
+                sprintf('Invoicing, %s: The page could not be made', $this->Number),
+                ['exception' => $e]
+            );
+        }
+    }
+
+    /**
+     * The page (HTML): as it was recorded for an issued document, as it would be now for a draft.
+     */
+    public function DocumentPage(): string
+    {
+        return $this->freeze()?->html() ?? (string) $this->forTemplate();
+    }
+
+    /**
+     * The PDF: always the same file for an issued document. Use this one to send or show it.
+     */
+    public function PdfData(): string
+    {
+        return $this->freeze()?->pdf() ?? PdfRenderer::pdf((string) $this->forTemplate());
+    }
+
+    public function PdfFileName(): string
+    {
+        return trim((string) preg_replace('/[^A-Za-z0-9._-]+/', '-', (string) ($this->Number ?: 'draft')), '-.') . '.pdf';
+    }
+
+    /**
+     * Whether it was issued before version 1.3. Such a document keeps what it printed then: always "Paid" or "Refunded", and
+     * the same font.
+     */
+    public function IsFromBefore13(): bool
+    {
+        return $this->isIssued() && !$this->PaymentStatus;
+    }
+
+    /**
+     * What the document says about its payment, for the templates:
+     * Label, Paid, Due (amounts, empty when they are zero), PayBy (a date), Via (the payment method) and IsApproved.
+     */
+    public function PrintedPayment(): ArrayData
+    {
+        if ($this->IsFromBefore13()) {
+            $isInvoice = $this instanceof ShopInvoice;
+            $payment = new DocumentPayment($isInvoice ? DocumentPayment::PAID : DocumentPayment::REFUNDED);
+        } elseif ($this->isIssued()) {
+            $payment = new DocumentPayment((string) $this->PaymentStatus, (float) $this->AmountPaid, (float) $this->AmountDue);
+        } else {
+            $payment = $this->currentState();
+        }
+        $money = $this->Payment();
+        $isSettled = $money->exists()
+            && ($this->IsFromBefore13() || in_array($money->Status, ['Captured', 'Refunded'], true));
+
+        return $this->paymentData($payment)->setField('Via', $isSettled ? (string) $money->Gateway : '');
+    }
+
+    /**
+     * The same as it is now, to show next to the document.
+     */
+    public function CurrentPayment(): ArrayData
+    {
+        return $this->paymentData($this->currentState());
+    }
+
+    /**
+     * CurrentPayment() in a few words: "Paid", or "€ 20.00 to pay by 9 Jan 2027".
+     */
+    public function PaymentNow(): string
+    {
+        $payment = $this->CurrentPayment();
+        if (!$payment->Due) {
+            return (string) $payment->Label;
+        }
+
+        $amount = ['amount' => strip_tags((string) $payment->Due->Nice())];
+
+        // The term starts when it is issued.
+        return $payment->PayBy && $this->isIssued()
+            ? _t('SilverShop\\Invoicing\\Document.TO_PAY_BY', '{amount} to pay by {date}', $amount + [
+                'date' => $payment->PayBy->Nice(),
+            ])
+            : _t('SilverShop\\Invoicing\\Document.TO_PAY_AMOUNT', '{amount} to pay', $amount);
+    }
+
+    private function paymentData(DocumentPayment $payment): ArrayData
+    {
+        $amount = static fn (float $value): ?DBField => $value > 0 ? DBField::create_field(ShopCurrency::class, $value) : null;
+        $by = $payment->due > 0 ? $this->payBy() : null;
+
+        return ArrayData::create([
+            'Label' => $payment->label(),
+            'Paid' => $amount($payment->paid),
+            'Due' => $amount($payment->due),
+            'PayBy' => $by ? DBField::create_field('Date', $by) : null,
+            'IsApproved' => $payment->status === DocumentPayment::AUTHORISED,
+        ]);
+    }
+
+    /**
+     * The address of the PDF for the customer. With the key of the order, if it has one (silvershop-suite/order-confirmation),
+     * a guest doesn't need to log in.
+     */
+    public function PdfLink(): string
+    {
+        $url = $this->DocumentURL();
+        $order = $this->Order();
+        $key = $order->exists() ? (string) $order->getField('GuestToken') : '';
+
+        return $url === '' ? '' : $url . '/pdf' . ($key === '' ? '' : '?t=' . rawurlencode($key));
     }
 
     /**
@@ -161,7 +547,8 @@ trait NumberedImmutableDocument
 
         $order = $this->Order();
 
-        return (bool) ($order && $order->exists() && $member && (int) $order->MemberID === (int) $member->ID);
+        // A draft isn't sent yet and can still change.
+        return $this->isIssued() && $order && $order->exists() && $member && (int) $order->MemberID === (int) $member->ID;
     }
 
     /**
@@ -188,6 +575,15 @@ trait NumberedImmutableDocument
         return $this->Lines()->filter('Kind', 'Item');
     }
 
+    /**
+     * Whether the product lines have the texts of {@link DocumentLineText}. A document from before 1.3 doesn't, and keeps
+     * the columns it was issued with.
+     */
+    public function HasLineTexts(): bool
+    {
+        return (string) $this->ItemLines()->first()?->QuantityText !== '';
+    }
+
     public function ModifierLines()
     {
         // Hide zero-amount adjustments (e.g. a $0 discount) — they only add noise.
@@ -201,6 +597,65 @@ trait NumberedImmutableDocument
     public function TaxLines()
     {
         return $this->Lines()->filter('Kind', 'Tax')->exclude('Amount', 0);
+    }
+
+    /**
+     * The VAT table under the totals: for each rate the amount without VAT and the VAT, and the totals of both. See
+     * {@link DocumentVat::table()}. In a template: Rows (each with Rate, Note, Net, Vat), Net, Vat and IsReverseCharge.
+     *
+     * Null for a document without VAT, and for one from before version 1.3: that keeps the page it was issued with.
+     */
+    public function VatTable(): ?ArrayData
+    {
+        if ($this->IsFromBefore13()) {
+            return null;
+        }
+
+        $isReverseCharge = $this->isReverseCharged();
+        $table = DocumentVat::table($this->Lines()->toArray(), $isReverseCharge);
+        $hasRates = (bool) array_filter(array_keys($table), static fn (string $rate): bool => (float) $rate > 0);
+        if (!$hasRates && !$isReverseCharge) {
+            return null;
+        }
+
+        $money = static fn (float $amount): DBField => DBField::create_field(ShopCurrency::class, $amount);
+        $note = $isReverseCharge ? DocumentVat::reverseChargeText() : '';
+        $rows = ArrayList::create();
+        $net = 0;
+        $vat = 0;
+        foreach ($table as $rate => [$without, $in]) {
+            $rows->push(ArrayData::create([
+                'Rate' => (float) $rate > 0
+                    ? DocumentVat::percentage((float) $rate)
+                    : _t('SilverShop\\Invoicing\\VatTable.NONE', 'No VAT'),
+                'RateValue' => (float) $rate,
+                'Note' => $note,
+                'Net' => $money($without),
+                'Vat' => $money($in),
+            ]));
+            $net += Amount::cents($without);
+            $vat += Amount::cents($in);
+        }
+
+        return ArrayData::create([
+            'Rows' => $rows,
+            'Net' => $money(Amount::fromCents($net)),
+            'Vat' => $money(Amount::fromCents($vat)),
+            'IsReverseCharge' => $isReverseCharge,
+        ]);
+    }
+
+    /**
+     * Whether the customer pays the VAT (silvershop-suite/vat-compliance). A credit memo follows its invoice.
+     */
+    public function isReverseCharged(): bool
+    {
+        $invoice = $this instanceof ShopCreditMemo ? $this->Invoice() : $this;
+        $order = $this->Order();
+
+        return ($invoice->exists() && $invoice->getField('ReverseCharge'))
+            || ($order->exists() && $order->getField('ReverseCharge'))
+            || (bool) array_filter($this->Lines()->toArray(), [DocumentVat::class, 'isRemovedVat']);
     }
 
     public function Subtotal(): DBField
@@ -260,21 +715,53 @@ trait NumberedImmutableDocument
     }
 
     /**
-     * Render a template with i18n temporarily switched to this document's frozen locale, so the live
-     * template chrome matches the snapshotted line titles. Falls back to the ambient locale when unset.
+     * For forTemplate(): the recorded page, or a new one in the language of the document and with the templates of the shop.
+     * In the CMS those of the CMS are active, so a copy of the template in a theme wouldn't be found there.
      */
     protected function renderInDocumentLocale(string $template): string
     {
-        $locale = (string) $this->Locale;
-        if (!$locale) {
-            return (string) $this->renderWith($template);
+        if (!$this->isRecording && $frozen = $this->freeze()) {
+            return $frozen->html();
         }
-        $previous = i18n::get_locale();
-        i18n::set_locale($locale);
+
+        $themes = SSViewer::get_themes();
+        $isCMS = class_exists(LeftAndMain::class) && $themes === LeftAndMain::config()->uninherited('admin_themes');
+        if ($isCMS) {
+            SSViewer::set_themes((array) SSViewer::config()->uninherited('themes'));
+        }
+        $render = fn (): string => (string) $this->renderWith($template);
+        $locale = (string) $this->Locale;
         try {
-            return (string) $this->renderWith($template);
+            return $locale ? self::withLocale($locale, fn (): string => self::withContentLocale($locale, $render)) : $render();
         } finally {
-            i18n::set_locale($previous);
+            if ($isCMS) {
+                SSViewer::set_themes($themes);
+            }
+        }
+    }
+
+    /**
+     * With tractorcow/silverstripe-fluent, the settings that are printed have to be in the language of the document too.
+     */
+    private static function withContentLocale(string $locale, callable $render): string
+    {
+        $state = 'TractorCow\\Fluent\\State\\FluentState';
+        $locales = 'TractorCow\\Fluent\\Model\\Locale';
+        if (!class_exists($state) || !$locales::getByLocale($locale)) {
+            return $render();
+        }
+
+        // The first versions of CMS 6 give back settings that were read before, in the other language.
+        $forget = static fn () => SiteConfig::singleton()->flushCache(false);
+        try {
+            return $state::singleton()->withState(static function ($state) use ($locale, $render, $forget): string {
+                $state->setLocale($locale);
+                $forget();
+
+                return $render();
+            });
+        } finally {
+            $forget();
         }
     }
 
@@ -325,6 +812,7 @@ trait NumberedImmutableDocument
         $fields = parent::getCMSFields();
 
         // New (unsaved) draft: explain the Add-new flow. Lines are snapshotted on save (onAfterWrite).
+        $fields->removeByName('ToCredit');
         if (!$this->isInDB()) {
             $fields->addFieldToTab('Root.Main', LiteralField::create(
                 'NewDraftHint',
@@ -337,6 +825,13 @@ trait NumberedImmutableDocument
                 )
                 . '</span></p>'
             ));
+        }
+
+        if ($this instanceof ShopCreditMemo && $this->isInDB() && !$this->isIssued()) {
+            $fields->addFieldToTab('Root.Main', LiteralField::create(
+                'DraftMemoHint',
+                '<p class="message warning">' . Convert::raw2xml($this->draftHint()) . '</p>'
+            ), 'Status');
         }
 
         // Show who/what the document is for, next to the order relation.
@@ -353,6 +848,33 @@ trait NumberedImmutableDocument
                 }
             } else {
                 $fields->addFieldsToTab('Root.Main', $summary);
+            }
+        }
+
+        $fields->removeByName(['PaymentStatus', 'AmountPaid', 'AmountDue', 'PayBy']);
+        if ($this->isInDB()) {
+            // What is true now, next to what the document says: that can't change any more.
+            $isIssued = $this->isIssued();
+            $summary = array_filter([
+                $isIssued ? ReadonlyField::create(
+                    'SummaryFrozen',
+                    _t('SilverShop\\Invoicing\\Document.FROZEN', 'Recorded'),
+                    $this->FrozenSummary()
+                ) : null,
+                $isIssued ? ReadonlyField::create(
+                    'SummaryPrinted',
+                    _t('SilverShop\\Invoicing\\Document.PRINTED', 'On the document'),
+                    $this->PrintedPayment()->Label
+                ) : null,
+                $this instanceof ShopInvoice ? ReadonlyField::create(
+                    'SummaryPayment',
+                    _t('SilverShop\\Invoicing\\Document.PAYMENT_NOW', 'Payment now'),
+                    $this->PaymentNow()
+                ) : null,
+            ]);
+            // Each one goes right below the currency, so the last one is on top.
+            foreach ($summary as $field) {
+                $fields->insertAfter('Currency', $field);
             }
         }
 
@@ -379,7 +901,7 @@ trait NumberedImmutableDocument
 
         // A draft is editable: keep the header/relation fields read-only (issue via the button, not by
         // hand), let staff edit only the customer note and the line quantities.
-        foreach (['Status', 'Number', 'Issued', 'Total', 'Currency', 'Locale', 'EmailSent', 'Order', 'Payment'] as $name) {
+        foreach (['Status', 'Number', 'Issued', 'Total', 'Currency', 'Locale', 'EmailSent', 'Order', 'Payment', 'Invoice'] as $name) {
             if ($field = $fields->dataFieldByName($name)) {
                 $fields->makeFieldReadonly($field);
             }
@@ -389,18 +911,57 @@ trait NumberedImmutableDocument
             'Optional note printed on the invoice (e.g. payment terms or a message). Editable while draft.'
         ));
 
-        // Level-2 editing: staff may change line quantities on a draft, but not add arbitrary lines.
+        // Level-2 editing: staff may change line quantities on a draft or delete lines, but not add arbitrary lines.
         $linesGrid = $fields->dataFieldByName('Lines');
         if ($linesGrid instanceof GridField) {
             $linesGrid->getConfig()
                 ->removeComponentsByType(GridFieldAddNewButton::class)
-                ->removeComponentsByType(GridFieldAddExistingAutocompleter::class);
+                ->removeComponentsByType(GridFieldAddExistingAutocompleter::class)
+                // "Unlink" would leave the line in the database, and the total as it was.
+                ->removeComponentsByType(GridFieldDeleteAction::class)
+                ->addComponent(GridFieldDeleteAction::create());
         }
 
         // Extension point: modify the final field list (after this module's own additions).
         $this->extend('updateDocumentCMSFields', $fields);
 
         return $fields;
+    }
+
+    /**
+     * For staff: since when the document can't change any more, and whether its file is there.
+     */
+    public function FrozenSummary(): string
+    {
+        $frozen = FrozenDocument::of($this);
+        if (!$frozen) {
+            return _t(
+                'SilverShop\\Invoicing\\Document.FROZEN_NOT',
+                'Not yet. This happens when it is opened or emailed. Until then it follows the settings of the shop.'
+            );
+        }
+
+        $date = ['date' => DBDatetime::create()->setValue($frozen->Created)->Nice()];
+        $summary = [$frozen->WhenIssued
+            ? _t('SilverShop\\Invoicing\\Document.FROZEN_ISSUED', 'When it was issued, {date}.', $date)
+            : _t(
+                'SilverShop\\Invoicing\\Document.FROZEN_LATER',
+                'Since {date}. Before that it followed the settings of the shop, so an earlier copy can look different.',
+                $date
+            )];
+        if ($frozen->Checksum) {
+            $checksum = ['checksum' => $frozen->Checksum, 'file' => $frozen->FileName];
+            $summary[] = $frozen->hasFile()
+                ? _t('SilverShop\\Invoicing\\Document.FILE_OK', 'The PDF is kept (SHA-256 {checksum}).', $checksum)
+                : _t(
+                    'SilverShop\\Invoicing\\Document.FILE_GONE',
+                    'The PDF is not in the protected files, or damaged: {file} (SHA-256 {checksum}). '
+                    . 'It is made again from the recorded page each time.',
+                    $checksum
+                );
+        }
+
+        return implode(' ', $summary);
     }
 
     /**
@@ -423,7 +984,9 @@ trait NumberedImmutableDocument
         if (!$this->isIssued()) {
             // Draft: finalise it (optionally emailing), plus a draft PDF preview.
             $actions->push(
-                (new CustomAction('doIssue', _t('SilverShop\\Invoicing\\Document.ISSUE', 'Issue invoice')))
+                (new CustomAction('doIssue', $this instanceof ShopInvoice
+                    ? _t('SilverShop\\Invoicing\\Document.ISSUE', 'Issue invoice')
+                    : _t('SilverShop\\Invoicing\\Document.ISSUE_MEMO', 'Issue credit memo')))
                     ->setButtonIcon('check-mark-circle')
                     ->addExtraClass('btn-primary')
             );
@@ -463,6 +1026,10 @@ trait NumberedImmutableDocument
             }
             if ($this->canBeCancelled()) {
                 $actions->push(
+                    CustomAction::create('doCreditPart', _t('SilverShop\\Invoicing\\Document.CREDIT_PART', 'Credit a part'))
+                        ->setButtonIcon('back-in-time')
+                );
+                $actions->push(
                     (new CustomAction('doCancelInvoice', _t('SilverShop\\Invoicing\\Document.CANCEL', 'Cancel invoice')))
                         ->setButtonIcon('back-in-time')
                         ->setConfirmation(_t(
@@ -500,6 +1067,18 @@ trait NumberedImmutableDocument
     }
 
     /**
+     * The buttons don't save the form, and after this the texts can't be added any more.
+     */
+    private function takeNote(mixed $data): void
+    {
+        foreach (['CustomerNote', 'Reason'] as $field) {
+            if (is_array($data) && is_string($data[$field] ?? null) && $this->hasDatabaseField($field)) {
+                $this->$field = $data[$field];
+            }
+        }
+    }
+
+    /**
      * cms-actions handler: finalise the draft (assign its number + freeze it).
      */
     public function doIssue($data = null, $form = null, $controller = null): string
@@ -508,6 +1087,7 @@ trait NumberedImmutableDocument
             return _t('SilverShop\\Invoicing\\Document.ALREADY_ISSUED', 'This document is already issued.');
         }
 
+        $this->takeNote($data);
         $this->issue();
 
         return _t('SilverShop\\Invoicing\\Document.ISSUED_OK', 'Issued {number}.', ['number' => $this->Number]);
@@ -519,6 +1099,7 @@ trait NumberedImmutableDocument
     public function doIssueAndEmail($data = null, $form = null, $controller = null): string
     {
         if (!$this->isIssued()) {
+            $this->takeNote($data);
             $this->issue();
         }
 

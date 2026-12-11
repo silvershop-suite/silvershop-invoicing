@@ -14,6 +14,7 @@ use SilverStripe\Forms\GridField\GridField;
 use SilverStripe\Forms\GridField\GridFieldConfig_RecordEditor;
 use SilverStripe\Forms\GridField\GridFieldDataColumns;
 use SilverStripe\Forms\LiteralField;
+use SilverStripe\Forms\NumericField;
 use SilverStripe\Forms\TextareaField;
 use SilverStripe\Forms\TextField;
 use SilverStripe\ORM\FieldType\DBField;
@@ -30,6 +31,8 @@ use SilverStripe\ORM\FieldType\DBHTMLText;
  * @property string $InvoiceRegistrationNumber
  * @property string $InvoiceFooterText
  * @property string $InvoicePaperSize
+ * @property int    $InvoicePaymentDays
+ * @property string $InvoicePaymentText
  */
 class InvoiceSettingsExtension extends Extension
 {
@@ -43,6 +46,8 @@ class InvoiceSettingsExtension extends Extension
         'InvoiceAutoOnCapture' => 'Boolean(1)',
         'InvoiceEmailOnIssue' => 'Boolean',
         'InvoiceUseCustomerLocale' => 'Boolean',
+        'InvoicePaymentDays' => 'Int',
+        'InvoicePaymentText' => 'Text',
     ];
 
     private static array $has_one = [
@@ -84,10 +89,14 @@ class InvoiceSettingsExtension extends Extension
                 ->setDescription(_t(self::class . '.PAPER_SIZE_DESC', 'A4 is the European standard; Letter is US.')),
         ], $identity, [
             TextField::create('InvoiceRegistrationNumber', _t(self::class . '.REG_NUMBER', 'Registration / company no.')),
+            NumericField::create('InvoicePaymentDays', _t(self::class . '.PAYMENT_DAYS', 'Days to pay'))
+                ->setDescription(_t(self::class . '.PAYMENT_DAYS_DESC', 'Only on an invoice that is not paid yet: prints the last day to pay. 0 prints no date.')),
+            TextareaField::create('InvoicePaymentText', _t(self::class . '.PAYMENT_TEXT', 'How to pay'))
+                ->setDescription(_t(self::class . '.PAYMENT_TEXT_DESC', 'Only on an invoice that is not paid yet, such as the bank account and what to mention.')),
             TextareaField::create('InvoiceFooterText', _t(self::class . '.FOOTER_TEXT', 'Document footer text'))
                 ->setDescription(_t(self::class . '.FOOTER_TEXT_DESC', 'Payment terms / thank-you note printed at the bottom of every document.')),
             CheckboxField::create('InvoiceAutoOnCapture', _t(self::class . '.AUTO_ON_CAPTURE', 'Automatically create and issue an invoice when a payment is captured'))
-                ->setDescription(_t(self::class . '.AUTO_ON_CAPTURE_DESC', 'On: paid orders get a finalised invoice automatically. Off: staff create invoices manually (as drafts) from each order.')),
+                ->setDescription(_t(self::class . '.AUTO_ON_CAPTURE_DESC', 'On: paid orders get a finalised invoice automatically. The first payment gives one invoice for the whole order, and later payments are counted on it. Off: staff create invoices manually (as drafts) from each order.')),
             CheckboxField::create('InvoiceEmailOnIssue', _t(self::class . '.EMAIL_ON_ISSUE', 'Email the invoice to the customer when it is issued'))
                 ->setDescription(_t(self::class . '.EMAIL_ON_ISSUE_DESC', 'Automatically emails the PDF to the order email on capture. You can also email manually from each document.')),
             CheckboxField::create('InvoiceUseCustomerLocale', _t(self::class . '.USE_CUSTOMER_LOCALE', 'Issue documents in the customer\'s language'))
@@ -217,6 +226,11 @@ class InvoiceSettingsExtension extends Extension
     public function InvoiceFooterTextHTML(): DBHTMLText
     {
         return $this->multilineToHtml((string) $this->getOwner()->InvoiceFooterText);
+    }
+
+    public function InvoicePaymentTextHTML(): DBHTMLText
+    {
+        return $this->multilineToHtml((string) $this->getOwner()->InvoicePaymentText);
     }
 
     private function multilineToHtml(string $text): DBHTMLText

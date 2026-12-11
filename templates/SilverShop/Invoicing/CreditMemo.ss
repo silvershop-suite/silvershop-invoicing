@@ -6,10 +6,11 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title><%t SilverShop\Invoicing\Document.CREDITMEMO_TITLE "Credit Memo" %> $Number</title>
+    <% if not $IsFromBefore13 %><meta name="silvershop-page-label" content="<%t SilverShop\Invoicing\Document.CREDITMEMO_TITLE "Credit Memo" %> $Number" /><% end_if %>
     <% include SilverShop\Invoicing\Includes\DocumentStyle %>
 </head>
 <body>
-<div class="doc">
+<div class="doc<% if not $IsFromBefore13 %> doc--all-letters<% end_if %>">
     <% if not $IsIssued %><div class="draft-banner"><%t SilverShop\Invoicing\Document.DRAFT_BANNER "DRAFT — not yet issued. This is a preview and has no number." %></div><% end_if %>
     <table class="head">
         <tr>
@@ -22,9 +23,9 @@
             </td>
             <td class="head__right">
                 <div class="doc__title"><%t SilverShop\Invoicing\Document.CREDITMEMO_TITLE "Credit Memo" %></div>
-                <p class="doc__ref">$Number &middot; $Issued.Nice</p>
+                <p class="doc__ref"><% if $IsIssued %>$Number &middot; $Issued.Nice<% else %><%t SilverShop\Invoicing\Document.DRAFT "Draft" %><% end_if %></p>
                 <p class="doc__ref"><%t SilverShop\Invoicing\Document.ORDER "Order" %> $Order.Reference</p>
-                <span class="badge badge--refund"><%t SilverShop\Invoicing\Document.REFUNDED "Refunded" %></span>
+                <% if $IsIssued %><span class="badge badge--refund">$PrintedPayment.Label</span><% else %><span class="badge badge--draft"><%t SilverShop\Invoicing\Document.DRAFT "Draft" %></span><% end_if %>
             </td>
         </tr>
     </table>
@@ -42,7 +43,7 @@
         </tr>
     </table>
 
-    <table class="lines">
+    <table class="lines<% if $HasLineTexts %> lines--detailed<% end_if %>">
         <thead>
             <tr>
                 <th class="desc"><%t SilverShop\Invoicing\Document.DESCRIPTION "Description" %></th>
@@ -54,8 +55,8 @@
         <tbody>
             <% loop $ItemLines %>
                 <tr>
-                    <td class="desc">$Title<% if $SKU %><span class="sku"><%t SilverShop\Invoicing\Document.SKU "SKU" %> $SKU</span><% end_if %></td>
-                    <td class="num">$Quantity</td>
+                    <td class="desc">$Title<% if $Details %><div class="details">$Details</div><% end_if %><% if $SKU %><span class="sku"><%t SilverShop\Invoicing\Document.SKU "SKU" %> $SKU</span><% end_if %></td>
+                    <td class="num"><% if $QuantityText %>$QuantityText<% else %>$Quantity<% end_if %></td>
                     <td class="num">$UnitAmount.Nice</td>
                     <td class="num">$Amount.Nice</td>
                 </tr>
@@ -72,21 +73,25 @@
                     <% loop $ModifierLines %>
                         <tr><td>$Title</td><td class="num">$Amount.Nice</td></tr>
                     <% end_loop %>
-                    <tr class="grand"><td><%t SilverShop\Invoicing\Document.REFUNDED "Refunded" %></td><td class="num">$Total.Nice</td></tr>
-                    <% loop $TaxLines %>
+                    <tr class="grand"><td>$PrintedPayment.Label</td><td class="num">$Total.Nice</td></tr>
+                    <% if not $VatTable %><% loop $TaxLines %>
                         <tr class="tax-memo"><td><%t SilverShop\Invoicing\Document.INCLUDES "Includes {title}" title=$Title %></td><td class="num">$Amount.Nice</td></tr>
-                    <% end_loop %>
+                    <% end_loop %><% end_if %>
                 </table>
             </td>
         </tr>
     </table>
+
+    <% include SilverShop\Invoicing\Includes\VatTable %>
+
+    <% if $Invoice.ReverseCharge && not $IsFromBefore13 %><div class="doc__note doc__note--reverse-charge">$Invoice.ReverseChargeNote</div><% end_if %>
 
     <% if $CustomerNote %><div class="doc__note">$CustomerNote</div><% end_if %>
 
     <table class="foot">
         <tr>
             <td><% if $SiteConfig.InvoiceFooterText %>$SiteConfig.InvoiceFooterTextHTML<% else %><%t SilverShop\Invoicing\Document.CM_FOOTER "Credit memo for order {ref}." ref=$Order.Reference %><% end_if %></td>
-            <td class="foot__right"><% if $Payment %><%t SilverShop\Invoicing\Document.REFUNDED_VIA "Refunded via {gateway}" gateway=$Payment.Gateway %><% end_if %></td>
+            <td class="foot__right"><% if $PrintedPayment.Via %><%t SilverShop\Invoicing\Document.REFUNDED_VIA "Refunded via {gateway}" gateway=$PrintedPayment.Via %><% end_if %></td>
         </tr>
     </table>
 </div>

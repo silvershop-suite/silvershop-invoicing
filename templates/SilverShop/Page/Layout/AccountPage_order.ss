@@ -25,7 +25,7 @@
                     <h3><%t SilverShop\Invoicing.DOCUMENTS "Documents" %></h3>
                     <ul>
                         <% loop $CustomerInvoices %>
-                            <li><a href="{$DocumentURL}/pdf" target="_blank" rel="noopener"><%t SilverShop\Invoicing.INVOICE "Invoice" %> $Number (PDF)</a></li>
+                            <li><a href="{$DocumentURL}/pdf" target="_blank" rel="noopener"><%t SilverShop\Invoicing.INVOICE "Invoice" %> $Number (PDF)</a>, $PaymentNow</li>
                         <% end_loop %>
                         <% loop $CustomerCreditMemos %>
                             <li><a href="{$DocumentURL}/pdf" target="_blank" rel="noopener"><%t SilverShop\Invoicing.CREDITMEMO "Credit memo" %> $Number (PDF)</a></li>

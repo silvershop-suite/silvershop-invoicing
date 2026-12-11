@@ -2,6 +2,7 @@
 
 namespace SilverShop\Invoicing\Tests;
 
+use SilverShop\Invoicing\CreditMemoService;
 use SilverShop\Invoicing\InvoiceService;
 use SilverShop\Invoicing\ShopInvoice;
 use SilverShop\Model\Order;
@@ -61,8 +62,8 @@ class ShopInvoiceTest extends SapphireTest
     public function testNumbersAreSequential(): void
     {
         $order = $this->objFromFixture(Order::class, 'order');
-        $a = InvoiceService::invoiceForOrder($order);
-        $b = InvoiceService::invoiceForOrder($order);
+        $a = $this->invoiceAgain($order);
+        $b = $this->invoiceAgain($order);
 
         $this->assertNotEquals($a->Number, $b->Number);
     }
@@ -72,9 +73,9 @@ class ShopInvoiceTest extends SapphireTest
         $order = $this->objFromFixture(Order::class, 'order');
         $year = date('Y');
 
-        $a = InvoiceService::invoiceForOrder($order);
-        $b = InvoiceService::invoiceForOrder($order);
-        $c = InvoiceService::invoiceForOrder($order);
+        $a = $this->invoiceAgain($order);
+        $b = $this->invoiceAgain($order);
+        $c = $this->invoiceAgain($order);
 
         // Format: INV-<year>-<zero-padded sequence>.
         $this->assertMatchesRegularExpression('/^INV-' . $year . '-\d{5}$/', $a->Number);
@@ -151,5 +152,17 @@ class ShopInvoiceTest extends SapphireTest
         $invoice->Total = 1;
         $this->expectException(ValidationException::class);
         $invoice->write();
+    }
+
+    /**
+     * An order is only invoiced once, so the one before is cancelled first.
+     */
+    private function invoiceAgain(Order $order): ShopInvoice
+    {
+        foreach (ShopInvoice::get()->filter('OrderID', $order->ID) as $invoice) {
+            CreditMemoService::creditMemoForInvoice($invoice);
+        }
+
+        return InvoiceService::invoiceForOrder($order);
     }
 }

@@ -29,10 +29,14 @@
         "lekoala/silverstripe-cms-actions": "^2.0"
     },
     "require-dev": {
+        "omnipay/dummy": "^3.0",
         "phpunit/phpunit": "^11.0",
         "silverstripe/sqlite3": "^4"
     },
     "suggest": {
+        "silvershop-suite/decimal-quantity": "Shows the quantity with its unit on a line.",
+        "silvershop-suite/personalisation": "Shows an engraving or other personal text on a line.",
+        "silvershop-suite/product-bundles": "Shows the contents of a bundle on a line (1.2 or newer).",
         "silvershop-suite/store-profile": "Central shop identity (name, address, VAT, logo) shared with shipping labels and other modules."
     },
     "extra": {

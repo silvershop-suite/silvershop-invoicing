@@ -39,6 +39,10 @@ class InvoiceAdmin extends ModelAdmin
             $grid->setConfig($config);
             // Extension point: adjust the invoice grid (columns, buttons, config).
             $this->extend('updateDocumentsGridField', $grid);
+
+            foreach (array_filter([FreezeDocumentsTask::notice($this->modelClass), InvoicesToCheckReport::notice()]) as $notice) {
+                $form->Fields()->insertBefore($grid->getName(), $notice);
+            }
         }
 
         return $form;

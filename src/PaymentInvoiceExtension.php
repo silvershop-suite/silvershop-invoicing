@@ -2,12 +2,15 @@
 
 namespace SilverShop\Invoicing;
 
+use Psr\Log\LoggerInterface;
 use SilverStripe\Core\Extension;
+use SilverStripe\Core\Injector\Injector;
 use SilverStripe\SiteConfig\SiteConfig;
+use Throwable;
 
 /**
  * Applied to {@link \SilverStripe\Omnipay\Model\Payment}. When a payment is captured, issue an
- * immutable invoice for its order (idempotent per payment).
+ * immutable invoice for what isn't invoiced yet of its order (idempotent per payment).
  */
 class PaymentInvoiceExtension extends Extension
 {
@@ -25,7 +28,15 @@ class PaymentInvoiceExtension extends Extension
         }
 
         if ($payment->Status === 'Captured' && $payment->OrderID) {
-            InvoiceService::invoiceForPayment($payment);
+            // Core places the order after the payment is saved. The customer has paid, so a problem here may not stop that.
+            try {
+                InvoiceService::invoiceForPayment($payment);
+            } catch (Throwable $e) {
+                Injector::inst()->get(LoggerInterface::class)->error(
+                    sprintf('Invoicing, order %d: The invoice could not be made', $payment->OrderID),
+                    ['exception' => $e]
+                );
+            }
         }
     }
 }
