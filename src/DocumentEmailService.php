@@ -46,6 +46,7 @@ class DocumentEmailService
                 'Payment' => $document->CurrentPayment(),
             ]);
             $email->addAttachmentFromData($pdf, $document->PdfFileName(), 'application/pdf');
+            self::updateEmail($document, $email);
             $email->send();
         } catch (\Throwable $e) {
             Injector::inst()->get(LoggerInterface::class)->error(
@@ -70,6 +71,22 @@ class DocumentEmailService
         );
 
         return true;
+    }
+
+    /**
+     * Since 1.6. An extension of the document can change the email before it is sent, such as attach an e-invoice
+     * (silvershop-suite/e-invoice): `updateDocumentEmail(Email $email)`. A problem there is logged, and the email still goes.
+     */
+    private static function updateEmail($document, Email $email): void
+    {
+        try {
+            $document->extend('updateDocumentEmail', $email);
+        } catch (\Throwable $e) {
+            Injector::inst()->get(LoggerInterface::class)->error(
+                sprintf('Invoicing, %s: an extension could not change the email', $document->Number),
+                ['exception' => $e]
+            );
+        }
     }
 
     protected static function labelFor($document): string

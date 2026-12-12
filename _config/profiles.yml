@@ -39,7 +39,8 @@ SilverShop\Invoicing\CountryProfile:
       # Since 1.5. The label of the tax number on a document: a text or a lang key. Empty: "Tax number".
       tax_number_label: ''
       # Since 1.5. From this date (Y-m-d) an invoice or credit memo to a business with a VAT number of the shop's own country has
-      # to be a structured e-invoice, which this module doesn't make yet: staff get a warning, the document is not changed.
+      # to be a structured e-invoice, which this module doesn't make: staff get a warning, the document is not changed.
+      # silvershop-suite/peppol sends the e-invoice, and shows its status instead of the warning.
       # text: a lang key or text for the warning; empty: a general one. Empty from: none.
       domestic_business_einvoice:
         from: ''

@@ -278,6 +278,17 @@ trait NumberedImmutableDocument
         // Reference this document from its ledger posting entry (no-op without silvershop-suite/ledger).
         LedgerDocumentLink::linkDocument($this);
         $this->freezeWhenIssued();
+
+        // Since 1.6. For a module that records or sends something for an issued document (silvershop-suite/e-invoice,
+        // silvershop-suite/peppol). This may be in the middle of a payment: a problem is logged, never thrown.
+        try {
+            $this->extend('onAfterIssue');
+        } catch (Throwable $e) {
+            Injector::inst()->get(LoggerInterface::class)->error(
+                sprintf('Invoicing, %s: an extension failed after issuing', $this->Number),
+                ['exception' => $e]
+            );
+        }
     }
 
     /**

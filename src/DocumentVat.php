@@ -165,6 +165,24 @@ class DocumentVat
     }
 
     /**
+     * Since 1.6. What each group of the VAT table is made of: the lines in it, each with the part of it that is in that group.
+     * A product's part is its amount after its share of the discounts, so a discount is not a part of its own. Costs that follow
+     * the goods have a part in each group of the goods. The lines for the VAT itself are not parts. The amounts are as on the
+     * lines: with the VAT in them when the prices have it. For an e-invoice, which has the amount without VAT of each line, each
+     * discount and each cost (silvershop-suite/e-invoice); the VAT table says what they add up to.
+     *
+     * @param array<ShopInvoiceLine|ShopCreditMemoLine> $lines all lines of the document
+     * @return array<string, list<array{line: ShopInvoiceLine|ShopCreditMemoLine, amount: float}>> group => its parts
+     */
+    public static function components(array $lines): array
+    {
+        $sources = [];
+        self::parts(array_values(array_filter($lines, static fn ($line): bool => $line->Kind !== 'Tax')), $sources);
+
+        return $sources;
+    }
+
+    /**
      * The group of a line, see the class description.
      *
      * @param ?array{float, bool, int} $flat see flatRate()
@@ -401,11 +419,13 @@ class DocumentVat
      * For each group what the lines have of it, the VAT of that, and how.
      *
      * @param array<ShopInvoiceLine|ShopCreditMemoLine> $lines
+     * @param array<string, list<array{line: ShopInvoiceLine|ShopCreditMemoLine, amount: float}>> $sources gets what each group
+     *     is made of, see components()
      * @return array{array<string, float>, array<string, float>, array<string, string>} group => the amount without the lines
      *     for the VAT (without VAT when it is added, with it otherwise), group => the VAT that was added, is in it, or was taken
      *     out of it, and group => which of these
      */
-    private static function parts(array $lines): array
+    private static function parts(array $lines, array &$sources = []): array
     {
         $products = 0.0;
         $discount = 0.0;
@@ -425,17 +445,21 @@ class DocumentVat
         }
 
         $components = [];
-        $weights = self::weights($lines, $products, $discount, null, true, $components);
+        $sources = [];
+        $weights = self::weights($lines, $products, $discount, null, true, $components, $sources);
         if ($added > 0 && !self::explains($added, $weights)) {
             // The tax modifier added no VAT to the costs that follow the goods: the document shows what was charged, and the
             // checks before issuing say so.
-            $asCharged = self::weights($lines, $products, $discount, null, false);
+            $unused = [];
+            $asChargedSources = [];
+            $asCharged = self::weights($lines, $products, $discount, null, false, $unused, $asChargedSources);
             $flat = self::flatRate($lines);
-            $withFlat = $flat ? self::weights($lines, $products, $discount, $flat) : [];
-            $weights = match (true) {
-                self::explains($added, $asCharged) => $asCharged,
-                $withFlat && self::explains($added, $withFlat) => $withFlat,
-                default => $weights,
+            $flatSources = [];
+            $withFlat = $flat ? self::weights($lines, $products, $discount, $flat, true, $unused, $flatSources) : [];
+            [$weights, $sources] = match (true) {
+                self::explains($added, $asCharged) => [$asCharged, $asChargedSources],
+                $withFlat && self::explains($added, $withFlat) => [$withFlat, $flatSources],
+                default => [$weights, $sources],
             };
         }
         $amounts = Amount::split(array_sum($weights), $weights);
@@ -502,6 +526,8 @@ class DocumentVat
      * @param bool $follow whether costs that follow the goods are divided over them
      * @param array<string, list<float>> $components gets each group's lines: a product after its part of the discount, a cost, or
      *     the part of the costs that follow the goods
+     * @param array<string, list<array{line: ShopInvoiceLine|ShopCreditMemoLine, amount: float}>> $sources the same, with the
+     *     line each one comes from
      * @return array<string, float> group => what the lines have of it, the discount divided over the products. Not the lines
      *     for the VAT itself.
      */
@@ -511,9 +537,12 @@ class DocumentVat
         float $discount,
         ?array $flat = null,
         bool $follow = true,
-        array &$components = []
+        array &$components = [],
+        array &$sources = []
     ): array {
         $components = [];
+        $sources = [];
+        $followingLines = [];
         $weights = [];
         $items = [];
         $goods = [];
@@ -526,11 +555,13 @@ class DocumentVat
                 continue;
             } elseif ($follow && $line->getField('FollowsGoods') && $amount > 0) {
                 $following += $amount;
+                $followingLines[] = $line;
                 continue;
             }
             $key = self::groupOf($line, $flat);
             $weights[$key] = ($weights[$key] ?? 0.0) + $amount;
             $components[$key][] = $amount;
+            $sources[$key][] = ['line' => $line, 'amount' => $amount];
             if ($line->Kind === 'Item') {
                 $items[$key] = ($items[$key] ?? 0.0) + $amount;
                 if (!$line->getField('IsService')) {
@@ -550,9 +581,13 @@ class DocumentVat
             foreach ($base as $key => $amount) {
                 $weights[$key] = ($weights[$key] ?? 0.0) + $following * $amount / $all;
                 $components[$key][] = $following * $amount / $all;
+                foreach ($followingLines as $line) {
+                    $sources[$key][] = ['line' => $line, 'amount' => (float) $line->Amount * $amount / $all];
+                }
             }
         }
         $weights = array_filter($weights, static fn (float $amount): bool => Amount::cents($amount) > 0);
+        $sources = array_intersect_key($sources, $weights);
         uksort($weights, [self::class, 'compareInWeights']);
 
         return $weights;

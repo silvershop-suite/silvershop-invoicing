@@ -593,6 +593,23 @@ A copy of `Includes/DocumentStyle.ss` needs the rules for `lines--detailed` and 
 - **`OrderSupplyExtension`** — records the dispatch date, and issues the invoice at dispatch with `issue_on: dispatch`.
 - **`InvoiceAdmin`** (`/admin/invoices`) — global, filterable, Order/Customer columns, CSV export, no import.
 
+## Hooks for other modules
+
+Since 1.6, for modules that do something with an issued document, such as
+[silvershop-suite/e-invoice](https://github.com/silvershop-suite/silvershop-e-invoice) and
+[silvershop-suite/peppol](https://github.com/silvershop-suite/silvershop-peppol):
+
+- `onAfterIssue()` on `ShopInvoice` and `ShopCreditMemo`: after a document is issued, outside the transaction that issues it. A
+  problem in an extension is logged and never stops the payment or refund it may be part of.
+- `updateDocumentEmail(Email $email)` on the document: change the email of a document before it is sent, such as attach a file.
+  A problem is logged and the email still goes.
+- `DocumentVat::components($lines)`: what each group of the VAT table is made of (each product after its share of the
+  discounts, each cost or its share). An e-invoice needs an amount without VAT for each line, discount and cost that adds up to
+  the table.
+
+The older ones: `updateDocumentFromOrder`, `updateSnapshotLine`, `updateDocumentCheck`, `updateDocumentCMSFields`,
+`updateDocumentCMSActions`, `updateDocumentsGridField`.
+
 ## Ledger integration
 
 When [`silvershop-suite/ledger`](https://github.com/silvershop-suite/silvershop-ledger) is installed, every invoice
