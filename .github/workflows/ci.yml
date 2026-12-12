@@ -48,7 +48,8 @@ jobs:
         run: vendor/bin/phpunit
 
   # The invoicing tests that need silvershop-suite/vat-compliance and silvershop-suite/store-profile (intra-Community supply,
-  # reverse charge, the VAT return, the seller's legal name) are skipped above. Here they run with both installed.
+  # reverse charge, the VAT return, the seller's legal name; since 1.5 the return boxes of BE/FR for credit notes and the company
+  # details) are skipped above. Here they run with both installed: release store-profile 1.3 and vat-compliance 1.6 first.
   phpunit-with-modules:
     name: phpunit with vat-compliance + store-profile (PHP ${{ matrix.php }})
     runs-on: ubuntu-latest
@@ -70,7 +71,7 @@ jobs:
       - name: Add vat-compliance and store-profile
         env:
           COMPOSER_ROOT_VERSION: 1.x-dev
-        run: composer require --no-update --no-interaction "silvershop-suite/vat-compliance:^1.5" "silvershop-suite/store-profile:^1.2"
+        run: composer require --no-update --no-interaction "silvershop-suite/vat-compliance:^1.6" "silvershop-suite/store-profile:^1.3"
 
       - name: Install dependencies
         env:

@@ -551,6 +551,7 @@ class InvoicedOnceTest extends SapphireTest
     {
         foreach ([RuntimeException::class, TypeError::class] as $class) {
             $depth = DB::get_conn()->transactionDepth();
+            $next = $this->nextNumber();
             FailingLineTestExtension::$error = $class;
             ShopInvoiceLine::add_extension(FailingLineTestExtension::class);
             try {
@@ -565,15 +566,14 @@ class InvoicedOnceTest extends SapphireTest
             $this->assertSame('Paid', $this->reload($order)->Status);
             $this->assertCount(0, $this->invoices($order));
             $this->assertCount(0, $this->invoices($order, 'Draft'));
-            $this->assertSame(1, $this->nextNumber());
+            $this->assertSame($next, $this->nextNumber(), 'no number used');
 
             // Made when the payment is saved again, or by hand.
             $payment = $this->reload($payment);
             $payment->TransactionReference = 'Saved again';
             $payment->write();
             $this->assertInvoiced($order, 50);
-            $this->assertSame(2, $this->nextNumber());
-            DocumentNumberSequence::get()->removeAll();
+            $this->assertSame($next + 1, $this->nextNumber());
         }
     }
 

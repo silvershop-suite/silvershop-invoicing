@@ -80,6 +80,26 @@ you can run that each night.
 4. If you have your own copy of `Invoice.ss` or `CreditMemo.ss`: it keeps working, and keeps saying "Paid" on every invoice until
    you change it as below. It has no [VAT table](#vat-per-rate) until you add it.
 
+### After the update to 1.5
+
+Version 1.5 adds the rules of Belgium, Germany, France, Luxembourg and Austria. The Netherlands, the EU default and shops without
+a country work as before. Documents that were issued already don't change.
+
+1. Run `dev/build` (two new settings under Settings → Shop → Invoicing, see [Notes for a business](#notes-for-a-business)).
+2. With `silvershop-suite/store-profile` 1.3, fill in the [company details](#company-details) your country asks for.
+3. In German, a credit memo is now a **Rechnungskorrektur**, not a "Gutschrift": in German VAT law a Gutschrift is an invoice the
+   customer makes (self-billing, §14(2) UStG). The VAT number is labelled "USt-IdNr." instead of "MwSt.". This is for every shop
+   that issues documents in German. A long title is set a little smaller (`doc__title--long`), so the shop's name stays on one
+   line.
+4. Belgium and France: the shop's registration number is required (enterprise number, SIREN). Until it is filled in, an
+   invoice that issues itself stays a draft, as for the KVK number in the Netherlands.
+5. Belgium: every invoice shows the unit price with and without VAT (`unit_price_display: both`).
+6. Germany: a shop with only a **Steuernummer** fills it in as the **Tax number** (Store profile, or Settings → Shop → Invoicing
+   without the store profile); it takes the place of the USt-IdNr. (§14(4) Nr 2 UStG). See [Tax number](#tax-number).
+7. **E-invoicing is not in this module yet.** In Belgium an invoice between two Belgian VAT-registered businesses must be a
+   structured e-invoice (Peppol) since 1 January 2026, so the PDF is not the legal invoice there: staff get a warning on such a
+   document. Germany follows in 2027/2028 and France in 2026/2027. See [Country rules](#country-rules).
+
 ### After the update to 1.4
 
 Version 1.4 makes Dutch invoices legally correct, through [country rules](#country-rules) that other countries can use too.
@@ -238,6 +258,10 @@ The VAT in the table is the VAT summary of the document (its lines "VAT 21%"), w
 (`silvershop-suite/vat-compliance`, VAT by rate). The last credit memo of an invoice gets the VAT that is left of each rate, so
 an invoice and its credit memos are the same amounts.
 
+With `vat_rounding: per_line` (1.5) the VAT is rounded for each line and then added up per rate: a product after its part of the
+discount, or the part of the shipping at that rate. Then the three lines of 0.03 have 0.03 VAT together. The default is
+`per_rate`; Belgium, Germany, France, Luxembourg and Austria allow it, and Japan asks for it.
+
 **An issued document doesn't change**: it keeps the page that was recorded. One from before this version has no table.
 
 In your own copy of `Invoice.ss` or `CreditMemo.ss`, under the totals:
@@ -268,12 +292,53 @@ before 1.4. A profile builds on `eu` and `generic`.
 | `unit_price_display` | `net_for_business`, `net`, `gross`, `both` | net_for_business | net_for_business | gross |
 | `issue_on` | When an invoice is made by itself: `payment`, `dispatch`, `manual` | payment | payment | payment |
 | `required_seller_fields` | `LegalName`, `Address`, `VatNumber`, `RegistrationNumber` | all four | first three | none |
+| `recommended_seller_fields` | The same, and the [company details](#company-details), as a warning (1.5) | | | |
 | `required_buyer_fields` | For a business: `Address` | Address | Address | none |
-| `registration_label` | The name of the registration number | KVK | | (Reg.) |
-| `invoice_deadline` | For "Shipped, not yet invoiced": `next_month_15`, `days_<n>` | next_month_15 | | |
+| `buyer_vat_threshold` | For a business: the total with VAT above which the invoice needs its VAT number, as a warning (1.5) | | | |
+| `tax_number_instead_of_vat` | A [tax number](#tax-number) can take the place of the required VAT number (1.5) | off | off | off |
+| `tax_number_label` | The name of the tax number: a text or a lang key (1.5) | | | (Tax number) |
+| `domestic_business_einvoice` | `from` (a date) and `text`: from then a document to a business with a VAT number of the shop's country must be a structured e-invoice; staff get a warning (1.5) | | | |
+| `registration_label` | The name of the registration number: a text, or a lang key (1.5) | KVK | | (Reg.) |
+| `register_court_label` | The name of the register court in the company details, with `{court}` (1.5) | | | |
+| `invoice_deadline` | For "Shipped, not yet invoiced": `next_month_15`, `days_<n>`, `months_<n>` (1.5) | next_month_15 | | |
+| `supply_date` | The date of supply: `when_different` from the date of the invoice, or `always` (1.5) | when_different | when_different | when_different |
+| `vat_rounding` | `per_rate` or `per_line`, see [VAT per rate](#vat-per-rate) (1.5) | per_rate | per_rate | per_rate |
+| `retention_years` | Years to keep documents, from the end of the year of issue, for "Keep until" (1.5) | 7 | 10 | |
+| `number_year_start_month` | The month the year of a number series starts, see [Numbering](#numbering) (1.5) | 1 | 1 | 1 |
 | `small_business` | The small business scheme (also in the CMS) | off | off | off |
+| `small_business_text` | Lang key of its text | KOR | | general |
 | `category_texts` | Category => lang key, for a text of the country | | | |
+| `business_notes` | Texts under the totals of an invoice to a business (lang keys) (1.5) | | | |
+| `early_payment_default`, `late_payment_default` | What the notes say when the two settings below are empty (1.5) | | | |
+| `credit_memo_notes` | Texts on a credit memo that shows VAT (lang keys) (1.5) | | | |
 | `vat_return_boxes` | The boxes of the VAT return, for `silvershop-suite/vat-compliance` | 1a 1b 1c 1e 3a 3b | | |
+
+Since 1.5 there are profiles for Belgium, Germany, France, Luxembourg and Austria. Each builds on `eu`. What they change, with the
+law behind it (also in the comments of `_config/profiles.yml`; the law as in force in December 2026, not legal advice):
+
+| | BE | DE | FR | LU | AT |
+| --- | --- | --- | --- | --- | --- |
+| Registration number | Enterprise number, **required** (WER III.25) | Handelsregister (HGB §37a, GmbHG §35a) | SIREN, **required** (C. com. R123-237) | R.C.S. Luxembourg | FN (UGB §14) |
+| VAT number | | **Steuernummer will do** (§14(4) Nr 2 UStG) | | | |
+| Unit price | **with and without VAT, for everybody** (KB nr. 1 art. 5 §1, 8°) | without VAT for a business | without VAT for a business | without VAT for a business | without VAT for a business |
+| Register court | RPR / RPM + court (WVV 2:20) | Registergericht | RCS + city | | Firmenbuchgericht |
+| Date of supply | when different | **always** (§14(4) Nr 6 UStG) | **always** (C. com. L441-9) | when different | **always** (§11(1) Z 3 lit d UStG) |
+| Invoice deadline | 15th of next month | 6 months | at the supply | 15th of next month | 6 months |
+| Small business text | Bijzondere vrijstellingsregeling van belasting | Steuerbefreiung für Kleinunternehmer gemäß § 19 UStG | TVA non applicable, article 293 B du CGI | TVA non applicable – Article 57bis … | Umsatzsteuerfrei … § 6 Abs. 1 Z 27 UStG |
+| Notes | credit memo: "Btw terug te storten aan de Staat …" (KB nr. 4 art. 4) | | for a business: due date, discount, penalties, 40 € (C. com. L441-9, L441-10, D441-5) | | |
+| Checks (warnings) | bank account (WER III.25); **a Belgian business customer needs a Peppol e-invoice** (law of 6 February 2024) | | | | customer's UID above 10,000 € (§11(1) Z 3 lit b UStG) |
+| Keep for | 10 years | 8 years | 10 years | 10 years | 7 years |
+| VAT return | periodic return, grids 00-03, 44-49, credit notes in 48/49 (VAT 64) | Voranmeldung, Kz 81, 86, 35, 41, 43, 48, 21, 45 | CA3, lines 08, 9B, 09, T6, F2, E1, E2, credit memos in B5/F8 (VAT line 21) | TVA_DECM, 701-706, 031, 457, 014, 016, 423, 019 | UVA, KZ 022, 029, 006, 124, 017, 011, 020 |
+
+Shipping follows the goods in all five, divided over the rates in proportion to the goods (Belgium art. 26 WBTW, Germany UStAE 3.10,
+France BOI-TVA-BASE-10-20-10, Luxembourg art. 29 LTVA, Austria UStR Rz 347 and 1519). None of them prescribes the key for the
+division; the proportional one is the one Germany and Austria describe. VAT is rounded once per rate in all five; Belgium allows it
+per document, per line or per rate (KB nr. 8), Germany asks for half up (UStAE 14.5).
+
+**Not checked by the module**: what depends on the legal form (the managing directors of a German GmbH, the share capital of a French
+company); the language rules of Belgium (an enterprise with its seat in Flanders invoices in Dutch); e-invoicing (Belgium since
+2026, Germany 2027/2028, France 2026/2027; a later module); the new French mentions of the e-invoicing reform (the customer's
+SIREN, the delivery address, goods or services, VAT on debits), which an SME must print from 1 September 2027.
 
 Change one in your own YAML, or add a country:
 
@@ -284,10 +349,14 @@ SilverShop\Invoicing\CountryProfile:
       unit_price_display: net
       ancillary_modifiers:
         'App\Model\PaymentSurchargeModifier': true
-    BE:
-      extends: eu
-      registration_label: 'KBO'
+    CH:
+      extends: generic
+      registration_label: 'UID'
+      retention_years: 10
 ```
+
+A label or text can be a lang key, `Namespace\Class.KEY`, so that it follows the language of the document:
+`registration_label: 'App\Invoicing.REGISTRATION'` with `App\Invoicing: REGISTRATION: 'Firmennummer'` in your `lang/de.yml`.
 
 Lists are maps of `name: true`, so you turn one off with `name: false`.
 
@@ -368,6 +437,68 @@ profile, and empty follows it.
 **Reports → Shipped, not yet invoiced** lists the orders that are sent and not fully invoiced, with the last day for the invoice
 (Netherlands: the 15th of the month after the supply).
 
+## Tax number
+
+Some countries accept the number at the tax office instead of a VAT number: in Germany an invoice needs the Steuernummer **or**
+the USt-IdNr. (§14(4) Nr 2 UStG). Fill it in as **Tax number** in the store profile (`silvershop-suite/store-profile` 1.3), or
+under Settings → Shop → Invoicing without it. A document prints it when it is filled in, with the label of the country
+("Steuernummer 27/123/45678"); its format is not checked. With `tax_number_instead_of_vat` (Germany) it takes the place of the
+required VAT number, also for a Kleinunternehmer. An intra-Community supply or reverse charge still needs the VAT number of the
+shop (article 226(3) of the Directive): such a document stays a draft until it is filled in.
+
+## Company details
+
+Company law asks for more on business documents in some countries. With `silvershop-suite/store-profile` 1.3 a shop fills these
+in under **Settings → Shop → Store profile → Company details for invoices**, and the documents print the ones that are filled in,
+in their foot, with the labels of the country: "Sitz: Berlin · Registergericht: Amtsgericht Berlin-Charlottenburg ·
+Geschäftsführer: Erika Mustermann".
+
+| Field | Where the law asks for it |
+| --- | --- |
+| Legal form | DE, AT, BE, FR, LU (printed only when the legal name doesn't already say it) |
+| Registered office | DE (GmbH, AG), AT, BE, LU |
+| Register court | DE (Amtsgericht), AT (Firmenbuchgericht), BE (RPR/RPM and the court), FR (the city of the RCS) |
+| Managing directors | DE: all managing directors of a GmbH, the board of an AG |
+| Share capital | FR (companies); elsewhere only when it is printed at all |
+| Bank account | BE: every enterprise (WER art. III.25, since 2023) |
+
+What depends on the legal form is never checked. Belgium's bank account is a warning. Something else, such as the business permit
+number in Luxembourg ("Autorisation d'établissement n°"), goes in the document footer text.
+
+## Notes for a business
+
+A country can print texts under the totals of an invoice to a business (`business_notes`) or of a credit memo that shows VAT
+(`credit_memo_notes`). France prints the due date, the discount for early payment, the late payment penalties and the fixed 40 euro
+for recovery costs (Code de commerce L441-9, L441-10, D441-5). The two settings for them are under Settings → Shop → Invoicing, when
+the country has such texts:
+
+- **Late payment interest**: empty prints the rate of the law (France: "taux de la BCE majoré de 10 points", the profile's
+  `late_payment_default`).
+- **Discount for early payment**: empty prints "néant" (`early_payment_default`).
+
+The due date is the last day to pay (Days to pay), or the date of the invoice when it is paid. Belgium prints on a credit memo with
+VAT that the VAT goes back to the State, in so far as it was deducted (KB nr. 4 art. 4 §1, 3°).
+
+## Numbering
+
+Invoices are numbered INV-2026-00001 and credit memos CM-2026-00001, a series per year, without gaps. Since 1.5:
+
+- `number_year_start_month` (on `ShopInvoice` and `ShopCreditMemo`, or in the country profile): the month the year starts, for a
+  fiscal year. With 4 an invoice of February 2027 is INV-2026-000nn.
+- `number_pattern`: your own form, with `{prefix}`, `{year}`, `{fy}` (2026, or 2026-27 for a fiscal year) and `{number}`, such as
+  `'{prefix}{number}/{fy}'`. The series starts again when what is around `{number}` changes.
+- One series for both: give credit memos the prefix of the invoices (`number_prefix: 'INV-'`).
+- A number that exists already is never given again: the series goes on to the next free number.
+
+None of the five countries asks for more than unique numbers in one or more series; all of them allow a series per year and one of
+its own for credit memos. Without these settings the numbers are as before.
+
+## How long to keep documents
+
+Each profile has `retention_years`: NL 7, BE 10, DE 8, FR 10, LU 10, AT 7, the EU default 10. An issued document shows **Keep
+until** in the CMS: 31 December of the year of issue plus these years. Under the OSS scheme it is 10 years everywhere. The module
+deletes nothing.
+
 ## Credit memos for invoices made elsewhere
 
 A credit memo has to name the invoice it corrects (article 219). For an order without an invoice in this module (invoiced elsewhere,
@@ -393,6 +524,10 @@ A copy of `Invoice.ss` or `CreditMemo.ss` from before 1.4 keeps working. For the
 
 <%-- Credit memo: the invoice it corrects, with its date --%>
 <% if $OriginalNumber %>$OriginalNumber<% if $OriginalDate %> &middot; $OriginalDate.Nice<% end_if %><% end_if %>
+
+<%-- The texts of the country (1.5) and the company details in the foot --%>
+<% if $CountryNotes %><% loop $CountryNotes %><p>$Text</p><% end_loop %><% end_if %>
+<% if $SiteConfig.InvoiceCompanyDetails %>$SiteConfig.InvoiceCompanyDetails<% end_if %>
 
 <%-- The note for intra-Community supply and reverse charge: only when the VAT table doesn't already say it --%>
 <% if $ReverseCharge && not $VatTable.ShowsReverseCharge %>$ReverseChargeNote<% end_if %>
@@ -451,7 +586,7 @@ A copy of `Includes/DocumentStyle.ss` needs the rules for `lines--detailed` and 
 - **`OrderInvoiceExtension`** — the **Invoices** and **Credit memos** tabs on the order, with what they add up to.
 - **`InvoicesToCheckReport`** — orders with too much or too little invoiced, and documents that the checks kept a draft.
 - **`ShippedNotInvoicedReport`** — orders that are sent and not fully invoiced, with the last day for the invoice.
-- **`CountryProfile`** — the rules per country (`_config/profiles.yml`).
+- **`CountryProfile`** — the rules per country (`_config/profiles.yml`): generic, EU, NL, BE, DE, FR, LU, AT.
 - **`Tax\TaxDecider`** / **`Tax\ProductTaxClassDecider`** / **`Tax\TaxDecision`** — the VAT of each line.
 - **`Tax\AncillaryCosts`** — the VAT of shipping and other costs.
 - **`Check\DocumentValidator`** / **`Check\ProfileDocumentValidator`** — the checks before issuing.

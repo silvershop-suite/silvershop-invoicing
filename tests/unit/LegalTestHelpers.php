@@ -73,9 +73,11 @@ trait LegalTestHelpers
             'Company' => $company,
             'Address' => 'Customer Street 1',
             'City' => 'Customertown',
-            'PostalCode' => ['NL' => '1011 AB', 'BE' => '2000', 'DE' => '10115', 'CH' => '8001'][$country] ?? '12345',
+            'PostalCode' => ['NL' => '1011 AB', 'BE' => '2000', 'DE' => '10115', 'CH' => '8001', 'FR' => '69002', 'LU' => '1660',
+                'AT' => '1010'][$country] ?? '12345',
             // Core requires a state, whatever the country (silvershop-suite/address-formats makes that per country).
-            'State' => ['NL' => 'Noord-Holland', 'BE' => 'Antwerpen', 'DE' => 'Berlin', 'CH' => 'Zürich'][$country] ?? 'Region',
+            'State' => ['NL' => 'Noord-Holland', 'BE' => 'Antwerpen', 'DE' => 'Berlin', 'CH' => 'Zürich', 'FR' => 'Rhône',
+                'LU' => 'Luxembourg', 'AT' => 'Wien'][$country] ?? 'Region',
             'Country' => $country,
         ]);
         if ($address->hasField('HouseNumber')) {

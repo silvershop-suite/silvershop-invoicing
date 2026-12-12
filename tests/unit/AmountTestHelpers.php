@@ -87,7 +87,7 @@ trait AmountTestHelpers
 
     private function addItem(Order $order, string $title, float $price, float $quantity, float $rate = 0): float
     {
-        $product = Product::create(['Title' => $title, 'InternalItemID' => strtoupper($title), 'BasePrice' => $price]);
+        $product = Product::create(['Title' => $title, 'InternalItemID' => mb_strtoupper($title), 'BasePrice' => $price]);
         if ($rate) {
             $class = TaxClass::get()->filter('Title', 'VAT ' . $rate)->first() ?? TaxClass::create(['Title' => 'VAT ' . $rate]);
             $class->Rate = $rate;

@@ -22,6 +22,10 @@ use SilverStripe\ORM\DataObject;
  * Shipping and other costs that follow the goods ({@link Tax\AncillaryCosts}) are divided over the rates of the goods, in
  * proportion to their amounts. With prices with VAT that makes the parts without VAT proportional to the goods without VAT, as
  * the Belastingdienst asks.
+ *
+ * The VAT in prices with VAT is rounded once per rate on a document, or since 1.5 for each line and then added up per rate (the
+ * country profile's `vat_rounding: per_line`). A line is a product after its part of the discount, or the part of the costs
+ * that follow the goods at that rate.
  */
 class DocumentVat
 {
@@ -420,7 +424,8 @@ class DocumentVat
             }
         }
 
-        $weights = self::weights($lines, $products, $discount);
+        $components = [];
+        $weights = self::weights($lines, $products, $discount, null, true, $components);
         if ($added > 0 && !self::explains($added, $weights)) {
             // The tax modifier added no VAT to the costs that follow the goods: the document shows what was charged, and the
             // checks before issuing say so.
@@ -462,10 +467,13 @@ class DocumentVat
                 $modes[$key] = self::REMOVED;
             }
         }
+        $isPerLine = CountryProfile::current()->roundsVatPerLine();
         foreach ($amounts as $key => $amount) {
             if ($modes[$key] === self::IN_PRICES) {
                 $rate = self::parseKey($key)[1];
-                $vat[$key] = Amount::round($amount - Amount::round($amount / (1 + $rate)));
+                $vat[$key] = $isPerLine && !empty($components[$key])
+                    ? self::vatPerLine($components[$key], $rate)
+                    : Amount::round($amount - Amount::round($amount / (1 + $rate)));
             }
         }
 
@@ -473,14 +481,39 @@ class DocumentVat
     }
 
     /**
+     * The VAT in amounts with VAT, rounded for each of them and added up.
+     *
+     * @param list<float> $amounts
+     */
+    private static function vatPerLine(array $amounts, float $rate): float
+    {
+        $cents = 0;
+        foreach ($amounts as $amount) {
+            $each = Amount::cents($amount);
+            $cents += $each - (int) round($each / (1 + $rate), 0, PHP_ROUND_HALF_UP);
+        }
+
+        return Amount::fromCents($cents);
+    }
+
+    /**
      * @param array<ShopInvoiceLine|ShopCreditMemoLine> $lines
      * @param ?array{float, bool, int} $flat see flatRate()
      * @param bool $follow whether costs that follow the goods are divided over them
+     * @param array<string, list<float>> $components gets each group's lines: a product after its part of the discount, a cost, or
+     *     the part of the costs that follow the goods
      * @return array<string, float> group => what the lines have of it, the discount divided over the products. Not the lines
      *     for the VAT itself.
      */
-    private static function weights(array $lines, float $products, float $discount, ?array $flat = null, bool $follow = true): array
-    {
+    private static function weights(
+        array $lines,
+        float $products,
+        float $discount,
+        ?array $flat = null,
+        bool $follow = true,
+        array &$components = []
+    ): array {
+        $components = [];
         $weights = [];
         $items = [];
         $goods = [];
@@ -497,6 +530,7 @@ class DocumentVat
             }
             $key = self::groupOf($line, $flat);
             $weights[$key] = ($weights[$key] ?? 0.0) + $amount;
+            $components[$key][] = $amount;
             if ($line->Kind === 'Item') {
                 $items[$key] = ($items[$key] ?? 0.0) + $amount;
                 if (!$line->getField('IsService')) {
@@ -515,6 +549,7 @@ class DocumentVat
             }
             foreach ($base as $key => $amount) {
                 $weights[$key] = ($weights[$key] ?? 0.0) + $following * $amount / $all;
+                $components[$key][] = $following * $amount / $all;
             }
         }
         $weights = array_filter($weights, static fn (float $amount): bool => Amount::cents($amount) > 0);

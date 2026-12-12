@@ -20,10 +20,11 @@
                 <% if $SiteConfig.InvoiceTradingName %><p class="brand__trading"><%t SilverShop\Invoicing\Document.TRADING_AS "trading as {name}" name=$SiteConfig.InvoiceTradingName %></p><% end_if %>
                 <% if $SiteConfig.InvoiceSellerAddressHTML %><p class="brand__addr">$SiteConfig.InvoiceSellerAddressHTML</p><% end_if %>
                 <% if $SiteConfig.InvoiceVatNumberOrDefault %><p class="brand__meta"><%t SilverShop\Invoicing\Document.VAT "VAT" %> $SiteConfig.InvoiceVatNumberOrDefault</p><% end_if %>
+                <% if $SiteConfig.InvoiceTaxNumberOrDefault %><p class="brand__meta">$SiteConfig.InvoiceTaxNumberLabel $SiteConfig.InvoiceTaxNumberOrDefault</p><% end_if %>
                 <% if $SiteConfig.InvoiceRegistrationNumberOrDefault %><p class="brand__meta">$SiteConfig.InvoiceRegistrationLabel $SiteConfig.InvoiceRegistrationNumberOrDefault</p><% end_if %>
             </td>
             <td class="head__right">
-                <div class="doc__title"><%t SilverShop\Invoicing\Document.CREDITMEMO_TITLE "Credit Memo" %></div>
+                <div class="doc__title<% if $HasLongTitle %> doc__title--long<% end_if %>"><%t SilverShop\Invoicing\Document.CREDITMEMO_TITLE "Credit Memo" %></div>
                 <p class="doc__ref"><% if $IsIssued %>$Number &middot; $Issued.Nice<% else %><%t SilverShop\Invoicing\Document.DRAFT "Draft" %><% end_if %></p>
                 <p class="doc__ref"><%t SilverShop\Invoicing\Document.ORDER "Order" %> $Order.Reference</p>
                 <% if $IsIssued %><span class="badge badge--refund">$PrintedPayment.Label</span><% else %><span class="badge badge--draft"><%t SilverShop\Invoicing\Document.DRAFT "Draft" %></span><% end_if %>
@@ -44,7 +45,7 @@
         </tr>
     </table>
 
-    <table class="lines<% if $HasLineTexts %> lines--detailed<% end_if %>">
+    <table class="lines<% if $HasLineTexts %> lines--detailed<% end_if %><% if $UnitPriceColumns == 'both' %> lines--both<% end_if %>">
         <thead>
             <tr>
                 <th class="desc"><%t SilverShop\Invoicing\Document.DESCRIPTION "Description" %></th>
@@ -98,6 +99,9 @@
     <%-- The legal note when the VAT table doesn't already say that the customer pays the VAT. --%>
     <% if not $IsFromBefore13 && not $VatTable.ShowsReverseCharge %><% if $ReverseChargeNote %><div class="doc__note doc__note--reverse-charge">$ReverseChargeNote</div><% else_if $Invoice.ReverseCharge %><div class="doc__note doc__note--reverse-charge">$Invoice.ReverseChargeNote</div><% end_if %><% end_if %>
 
+    <%-- What the rules of the shop's country ask for here, such as payment terms for a business (France), since 1.5. --%>
+    <% if $CountryNotes %><div class="doc__note doc__note--country"><% loop $CountryNotes %><p>$Text</p><% end_loop %></div><% end_if %>
+
     <% if $CustomerNote %><div class="doc__note">$CustomerNote</div><% end_if %>
 
     <table class="foot">
@@ -105,6 +109,8 @@
             <td><% if $SiteConfig.InvoiceFooterText %>$SiteConfig.InvoiceFooterTextHTML<% else %><%t SilverShop\Invoicing\Document.CM_FOOTER "Credit memo for order {ref}." ref=$Order.Reference %><% end_if %></td>
             <td class="foot__right"><% if $PrintedPayment.Via %><%t SilverShop\Invoicing\Document.REFUNDED_VIA "Refunded via {gateway}" gateway=$PrintedPayment.Via %><% end_if %></td>
         </tr>
+        <%-- The company details of the store profile that the law asks for, since 1.5. --%>
+        <% if $SiteConfig.InvoiceCompanyDetails %><tr><td colspan="2" class="foot__company">$SiteConfig.InvoiceCompanyDetails</td></tr><% end_if %>
     </table>
 </div>
 </body>

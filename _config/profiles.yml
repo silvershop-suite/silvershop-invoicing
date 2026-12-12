@@ -26,18 +26,64 @@ SilverShop\Invoicing\CountryProfile:
       # business: Address.
       required_seller_fields: {}
       required_buyer_fields: {}
-      # The label of the registration number of the shop on a document (KVK, KBO, HRB). Empty: "Reg.".
+      # Since 1.5. Details of the shop that a document should have, as a warning that doesn't stop it: those of
+      # required_seller_fields, and the company details of the store profile (LegalForm, RegisteredOffice, RegisterCourt,
+      # Directors, ShareCapital, BankAccount).
+      recommended_seller_fields: {}
+      # Since 1.5. For a business customer: the total with VAT above which an invoice needs the customer's VAT number (Austria:
+      # 10000), as a warning. 0: none.
+      buyer_vat_threshold: 0
+      # Since 1.5. A tax number of the shop (Settings → Shop) can take the place of its VAT number in required_seller_fields
+      # (Germany). An intra-Community supply or reverse charge still needs the VAT number.
+      tax_number_instead_of_vat: false
+      # Since 1.5. The label of the tax number on a document: a text or a lang key. Empty: "Tax number".
+      tax_number_label: ''
+      # Since 1.5. From this date (Y-m-d) an invoice or credit memo to a business with a VAT number of the shop's own country has
+      # to be a structured e-invoice, which this module doesn't make yet: staff get a warning, the document is not changed.
+      # text: a lang key or text for the warning; empty: a general one. Empty from: none.
+      domestic_business_einvoice:
+        from: ''
+        text: ''
+      # The label of the registration number of the shop on a document (KVK, KBO, HRB). Empty: "Reg.". A text, or since 1.5 a lang
+      # key (Namespace\Class.KEY) for a label in the language of the document.
       registration_label: ''
-      # The last day for an invoice after the supply, for the report "Shipped, not yet invoiced": next_month_15, days_<n>, or
-      # empty for none.
+      # Since 1.5. The label of the register court in the company details of the store profile (silvershop-suite/store-profile
+      # 1.3): a text or a lang key, with {court} where the court goes (else it goes after the label). Empty: the court alone.
+      register_court_label: ''
+      # The last day for an invoice after the supply, for the report "Shipped, not yet invoiced": next_month_15, days_<n>,
+      # months_<n> (since 1.5), or empty for none.
       invoice_deadline: ''
+      # Since 1.5. The date of supply on an invoice: when_different (only when it isn't the date of the invoice, article 226(7)
+      # of the Directive) or always.
+      supply_date: when_different
+      # Since 1.5. How the VAT that is in prices with VAT is rounded: per_rate (once for everything of a rate on a document) or
+      # per_line (for each line after its part of the discount, then added up per rate). Half up, to the cent.
+      vat_rounding: per_rate
+      # Since 1.5. How many years documents have to be kept, counted from the end of the year of issue. The CMS shows "Keep
+      # until" on an issued document. 0: not known, nothing shown.
+      retention_years: 0
+      # Since 1.5. The month in which the year of the number series starts: 1 for the calendar year, 4 for April to March. A
+      # shop can set its own on ShopInvoice / ShopCreditMemo (number_year_start_month).
+      number_year_start_month: 1
       # Small business scheme: documents show no VAT and say why. Also a setting in the CMS.
       small_business: false
       small_business_text: 'SilverShop\Invoicing\VatCategory.SMALL_BUSINESS'
       # Category code => lang key, for a text of this country.
       category_texts: {}
+      # Since 1.5. Texts under the totals of an invoice for a business customer: lang key => true. They can use {date} (the due
+      # date, or the date of the invoice when it is paid), {terms} (Settings → Shop → Invoicing → Discount for early payment)
+      # and {rate} (Late payment interest). When those settings are empty: early_payment_default and late_payment_default (a
+      # text or a lang key).
+      business_notes: {}
+      early_payment_default: ''
+      late_payment_default: ''
+      # Since 1.5. Texts on a credit memo that shows VAT: lang key => true.
+      credit_memo_notes: {}
       # The VAT return: box => which rows go there. A row matches a box with its category and, when the box lists them, its
       # rate. The first box with rates that match wins, then the first without rates. Used by silvershop-suite/vat-compliance.
+      # Since vat-compliance 1.6 a box can also list the documents it takes (documents: { invoice: true } or
+      # { credit_memo: true }): a box for credit memos only gets their amounts as positive amounts, where other boxes subtract
+      # them. And a box can name the box for its VAT (vat_box).
       vat_return_boxes: {}
 
     # The EU (Directive 2006/112/EC). For member states without a profile of their own.
@@ -55,6 +101,8 @@ SilverShop\Invoicing\CountryProfile:
         VatNumber: true
       required_buyer_fields:
         Address: true
+      # Article 247: each member state sets it, from 4 to 10 years. The longest, for a member state without a profile.
+      retention_years: 10
 
     NL:
       extends: eu
@@ -65,6 +113,8 @@ SilverShop\Invoicing\CountryProfile:
       # Article 34g Wet OB: by the 15th of the month after the supply.
       invoice_deadline: next_month_15
       small_business_text: 'SilverShop\Invoicing\VatCategory.SMALL_BUSINESS_NL'
+      # Article 52 AWR: 7 years (10 for the OSS records and for real estate).
+      retention_years: 7
       # Aangifte omzetbelasting (Toelichting 2026). Exempt supplies are not in the return. The VAT on the margin of
       # margin goods goes in 1a, worked out by the bookkeeper.
       vat_return_boxes:
@@ -82,3 +132,256 @@ SilverShop\Invoicing\CountryProfile:
           categories: { G: true }
         '3b':
           categories: { K: true, AE: true }
+
+    # Belgium (law as in force in December 2026).
+    BE:
+      extends: eu
+      # WER art. III.25: the enterprise number on every invoice; WVV art. 2:20: "RPR" (RPM, RJP) and the court of the seat.
+      registration_label: 'SilverShop\Invoicing\CountryText.BE_REGISTRATION'
+      register_court_label: 'SilverShop\Invoicing\CountryText.BE_REGISTER'
+      required_seller_fields:
+        RegistrationNumber: true
+      # WER art. III.25 (since 26 January 2023): a bank account on invoices, for every enterprise.
+      recommended_seller_fields:
+        BankAccount: true
+      # KB nr. 1 art. 4 §1: by the 15th of the month after the supply.
+      invoice_deadline: next_month_15
+      # KB nr. 1 art. 5 §1, 8°: the unit price without VAT on every invoice, also to a consumer; it sees the price with VAT too.
+      unit_price_display: both
+      # Law of 6 February 2024 and KB nr. 1 art. 13ter (KB of 8 July 2025): between Belgian VAT-registered businesses only a
+      # structured e-invoice through Peppol, since 1 January 2026.
+      domestic_business_einvoice:
+        from: '2026-01-01'
+        text: 'SilverShop\Invoicing\CountryText.BE_EINVOICE'
+      # KB nr. 1 art. 5 §1, 10°quater (since 2025).
+      small_business_text: 'SilverShop\Invoicing\VatCategory.SMALL_BUSINESS_BE'
+      # KB nr. 4 art. 4 §1, 3°: the duplicate of a credit note says that the VAT goes back to the State.
+      credit_memo_notes:
+        'SilverShop\Invoicing\CountryText.BE_CREDIT_VAT': true
+      # Art. 60 WBTW (since 2023): 10 years from 1 January after the year of issue.
+      retention_years: 10
+      # Periodic VAT return (grids of the SPF notice of January 2014). Credit notes have grids of their own (48, 49, VAT in 64).
+      # Margin goods (00 for the purchase price, the margin in 01-03) are for the bookkeeper.
+      vat_return_boxes:
+        '00':
+          categories: { Z: true, E: true }
+          documents: { invoice: true }
+        '01':
+          categories: { S: true }
+          rates: { '0.06': true }
+          documents: { invoice: true }
+          vat_box: '54'
+        '02':
+          categories: { S: true }
+          rates: { '0.12': true }
+          documents: { invoice: true }
+          vat_box: '54'
+        '03':
+          categories: { S: true }
+          rates: { '0.21': true }
+          documents: { invoice: true }
+          vat_box: '54'
+        '44':
+          categories: { AE: true }
+          documents: { invoice: true }
+        '46':
+          categories: { K: true }
+          documents: { invoice: true }
+        '47':
+          categories: { G: true, O: true }
+          documents: { invoice: true }
+        '48':
+          categories: { K: true, AE: true }
+          documents: { credit_memo: true }
+        '49':
+          categories: { S: true, Z: true, E: true, G: true, O: true }
+          documents: { credit_memo: true }
+          vat_box: '64'
+
+    # Germany (law as in force in December 2026).
+    DE:
+      extends: eu
+      # HGB §37a, GmbHG §35a: the register court and the number ("HRB 12345"), when the business is registered. Not required:
+      # it depends on the legal form.
+      registration_label: 'SilverShop\Invoicing\CountryText.DE_REGISTRATION'
+      register_court_label: 'SilverShop\Invoicing\CountryText.DE_COURT'
+      # §14(2) UStG: within six months (by the 15th of the next month for an intra-Community supply, §14a(3)).
+      invoice_deadline: months_6
+      # §14(4) Nr 2 UStG: the Steuernummer or the USt-IdNr; §34a UStDV for a Kleinunternehmer.
+      tax_number_instead_of_vat: true
+      tax_number_label: 'SilverShop\Invoicing\CountryText.DE_TAX_NUMBER'
+      # §14(4) Nr 6 UStG: the date of supply on every invoice, also when it is the date of the invoice.
+      supply_date: always
+      # §19 UStG, §34a UStDV.
+      small_business_text: 'SilverShop\Invoicing\VatCategory.SMALL_BUSINESS_DE'
+      # §14a(6) UStG.
+      category_texts:
+        F: 'SilverShop\Invoicing\VatCategory.F_DE'
+      # §14b UStG, §147 AO (since 2025): 8 years.
+      retention_years: 8
+      # Umsatzsteuer-Voranmeldung 2026. Credit memos are subtracted in the same Kennzahl.
+      vat_return_boxes:
+        '81':
+          categories: { S: true }
+          rates: { '0.19': true }
+        '86':
+          categories: { S: true }
+          rates: { '0.07': true }
+        '35':
+          categories: { S: true }
+          vat_box: '36'
+        '41':
+          categories: { K: true }
+        '43':
+          categories: { G: true }
+        '48':
+          categories: { E: true }
+        '21':
+          categories: { AE: true }
+        '45':
+          categories: { O: true }
+
+    # France (law as in force in December 2026).
+    FR:
+      extends: eu
+      # Code de commerce R123-237: SIREN, and "RCS" with the city of the court.
+      registration_label: 'SIREN'
+      register_court_label: 'RCS'
+      required_seller_fields:
+        RegistrationNumber: true
+      # CGI art. 289 I-3: when the supply is made (by the 15th of the next month for an intra-Community supply).
+      invoice_deadline: days_0
+      # Code de commerce L441-9: the date of the sale on every invoice to a business.
+      supply_date: always
+      # CGI art. 293 B.
+      small_business_text: 'SilverShop\Invoicing\VatCategory.SMALL_BUSINESS_FR'
+      # BOI-TVA-DECLA-30-20-20-30 §70.
+      category_texts:
+        K: 'SilverShop\Invoicing\VatCategory.K_FR'
+      # Code de commerce L441-9, L441-10, D441-5: for a business customer.
+      business_notes:
+        'SilverShop\Invoicing\CountryText.FR_DUE_DATE': true
+        'SilverShop\Invoicing\CountryText.FR_EARLY_PAYMENT': true
+        'SilverShop\Invoicing\CountryText.FR_LATE_PENALTY': true
+        'SilverShop\Invoicing\CountryText.FR_RECOVERY_FEE': true
+      # L441-10: without terms of the shop, the rate of the ECB plus 10 points; no discount: "néant".
+      early_payment_default: 'SilverShop\Invoicing\CountryText.FR_EARLY_PAYMENT_NONE'
+      late_payment_default: 'SilverShop\Invoicing\CountryText.FR_LATE_RATE_DEFAULT'
+      # Code de commerce L123-22: 10 years.
+      retention_years: 10
+      # CA3 (3310-CA3-SD, 2026). Lines 08, 09, 9B and T6 add up to A1. Credit memos go to B5 and F8 (their VAT to line 21),
+      # never as amounts below zero.
+      vat_return_boxes:
+        '08':
+          categories: { S: true }
+          rates: { '0.2': true }
+          documents: { invoice: true }
+        '9B':
+          categories: { S: true }
+          rates: { '0.1': true }
+          documents: { invoice: true }
+        '09':
+          categories: { S: true }
+          rates: { '0.055': true }
+          documents: { invoice: true }
+        'T6':
+          categories: { S: true }
+          rates: { '0.021': true }
+          documents: { invoice: true }
+        'F2':
+          categories: { K: true }
+          documents: { invoice: true }
+        'E1':
+          categories: { G: true }
+          documents: { invoice: true }
+        'E2':
+          categories: { E: true, AE: true }
+          documents: { invoice: true }
+        'B5':
+          categories: { S: true }
+          documents: { credit_memo: true }
+          vat_box: '21'
+        'F8':
+          categories: { K: true, G: true, E: true, AE: true }
+          documents: { credit_memo: true }
+
+    # Luxembourg (law as in force in December 2026).
+    LU:
+      extends: eu
+      # The R.C.S. number of a company (law of 10 August 1915, art. 462-1, 710-10). Not required: a sole trader has none.
+      registration_label: 'R.C.S. Luxembourg'
+      # LTVA art. 63(5): by the 15th of the month after the supply.
+      invoice_deadline: next_month_15
+      # LTVA art. 57bis(5).
+      small_business_text: 'SilverShop\Invoicing\VatCategory.SMALL_BUSINESS_LU'
+      # LTVA art. 65(4): 10 years.
+      retention_years: 10
+      # Déclaration TVA (eCDF TVA_DECM 2026). Turnover 012 and 022 are sums. Credit memos are subtracted in the same box.
+      vat_return_boxes:
+        '701':
+          categories: { S: true }
+          rates: { '0.17': true }
+          vat_box: '702'
+        '703':
+          categories: { S: true }
+          rates: { '0.14': true }
+          vat_box: '704'
+        '705':
+          categories: { S: true }
+          rates: { '0.08': true }
+          vat_box: '706'
+        '031':
+          categories: { S: true }
+          rates: { '0.03': true }
+          vat_box: '040'
+        '457':
+          categories: { K: true }
+        '014':
+          categories: { G: true }
+        '016':
+          categories: { E: true }
+        '423':
+          categories: { AE: true }
+        '019':
+          categories: { O: true }
+
+    # Austria (law as in force in December 2026).
+    AT:
+      extends: eu
+      # UGB §14: Firmenbuchnummer and Firmenbuchgericht, when the business is in the Firmenbuch. Not required.
+      registration_label: 'FN'
+      register_court_label: 'SilverShop\Invoicing\CountryText.AT_COURT'
+      # §11(1) Z 1 UStG: within six months (by the 15th of the next month for an intra-Community supply).
+      invoice_deadline: months_6
+      # §11(1) Z 3 lit d UStG, UStR Rz 1511: the date of supply on every invoice.
+      supply_date: always
+      # §11(1) Z 3 lit b UStG: above 10,000 euro with VAT, the customer's UID.
+      buyer_vat_threshold: 10000
+      # §6(1) Z 27 UStG.
+      small_business_text: 'SilverShop\Invoicing\VatCategory.SMALL_BUSINESS_AT'
+      # §24(7) UStG.
+      category_texts:
+        F: 'SilverShop\Invoicing\VatCategory.F_DE'
+      # §132 BAO, §11(2) UStG: 7 years (10 for the OSS records).
+      retention_years: 7
+      # UVA (U30, 2026). Every row is also in KZ 000. Services to businesses in other member states are not in the UVA (they
+      # are in the recapitulative statement). Credit memos are subtracted in the same KZ.
+      vat_return_boxes:
+        '022':
+          categories: { S: true }
+          rates: { '0.2': true }
+        '029':
+          categories: { S: true }
+          rates: { '0.1': true }
+        '006':
+          categories: { S: true }
+          rates: { '0.13': true }
+        '124':
+          categories: { S: true }
+          rates: { '0.049': true }
+        '017':
+          categories: { K: true }
+        '011':
+          categories: { G: true }
+        '020':
+          categories: { E: true }

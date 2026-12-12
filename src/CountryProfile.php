@@ -26,7 +26,8 @@ use SilverStripe\SiteConfig\SiteConfig;
  *       registration_label: 'KBO'
  * ```
  *
- * Lists are maps of `name: true`, so a shop can turn one off with `name: false`.
+ * Lists are maps of `name: true`, so a shop can turn one off with `name: false`. A text can be a lang key
+ * (`Namespace\\Class.KEY`), for a text in the language of the document, see {@link text()}.
  */
 final class CountryProfile
 {
@@ -186,11 +187,80 @@ final class CountryProfile
     }
 
     /**
+     * A text of a profile in the language that is active: a lang key (`SilverShop\\Invoicing\\CountryText.BE_REGISTRATION`, a
+     * namespace with a backslash, one dot and no spaces), or the text itself ("KVK", "R.C.S. Luxembourg"). Both can have
+     * {placeholders} for the injection.
+     *
+     * @param array<string, string> $injection
+     */
+    public static function text(string $value, array $injection = []): string
+    {
+        $value = trim($value);
+        if (preg_match('/^[A-Za-z0-9_]+(\\\\[A-Za-z0-9_]+)+\.[A-Za-z0-9_]+$/', $value)) {
+            return (string) _t($value, $value, $injection);
+        }
+        $pairs = [];
+        foreach ($injection as $key => $replacement) {
+            $pairs['{' . $key . '}'] = (string) $replacement;
+        }
+
+        return strtr($value, $pairs);
+    }
+
+    /**
+     * Whether an invoice prints the date of supply always, or only when it isn't the date of the invoice (`supply_date`).
+     */
+    public function showsSupplyDateAlways(): bool
+    {
+        return $this->get('supply_date') === 'always';
+    }
+
+    /**
+     * Whether the VAT in prices with VAT is rounded for each line, then added up per rate (`vat_rounding: per_line`), instead of
+     * once per rate on a document.
+     */
+    public function roundsVatPerLine(): bool
+    {
+        return $this->get('vat_rounding') === 'per_line';
+    }
+
+    /**
+     * How many years documents are kept, counted from the end of the year of issue. 0 when the profile doesn't say.
+     */
+    public function retentionYears(): int
+    {
+        return max(0, (int) $this->get('retention_years', 0));
+    }
+
+    /**
+     * The last day a document issued on that date has to be kept (Y-m-d): 31 December of the year of issue plus the retention
+     * years. Null when the profile doesn't say.
+     */
+    public function keepUntil(string $issued): ?string
+    {
+        $time = strtotime($issued);
+        $years = $this->retentionYears();
+
+        return $years > 0 && $time !== false ? ((int) date('Y', $time) + $years) . '-12-31' : null;
+    }
+
+    /**
+     * The month in which the year of a number series starts: 1 for the calendar year.
+     */
+    public function numberYearStartMonth(): int
+    {
+        $month = (int) $this->get('number_year_start_month', 1);
+
+        return $month >= 1 && $month <= 12 ? $month : 1;
+    }
+
+    /**
      * The last day for the invoice of a supply on that date, or null when the profile has no deadline.
      *
      * - `next_month_15`: the 15th of the month after the supply (Netherlands, article 34g Wet OB; article 222 of the Directive
      *   for intra-Community supplies).
      * - `days_<n>`: n days after the supply.
+     * - `months_<n>`: n months after the supply (Germany and Austria: six).
      */
     public function invoiceDeadline(string $supplied): ?string
     {
@@ -204,6 +274,9 @@ final class CountryProfile
         }
         if (preg_match('/^days_(\d+)$/', $rule, $match)) {
             return date('Y-m-d', strtotime('+' . (int) $match[1] . ' days', $time));
+        }
+        if (preg_match('/^months_(\d+)$/', $rule, $match)) {
+            return date('Y-m-d', strtotime('+' . (int) $match[1] . ' months', $time));
         }
 
         return null;

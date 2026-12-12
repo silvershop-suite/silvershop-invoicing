@@ -181,15 +181,30 @@ class ShopInvoice extends DataObject
      */
     protected function recordIssue(): void
     {
-        $order = $this->Order();
-        if ($this->SupplyDate || !$order->exists()) {
+        if ($this->SupplyDate) {
             return;
         }
-        if ($order->Dispatched) {
-            $this->SupplyDate = date('Y-m-d', strtotime((string) $order->Dispatched));
-            $this->SupplyDateType = 'delivery';
+        [$date, $type] = $this->expectedSupplyDate() ?? [null, null];
+        if ($date) {
+            $this->SupplyDate = $date;
+            $this->SupplyDateType = $type;
+        }
+    }
 
-            return;
+    /**
+     * The date of supply the invoice gets when it is issued now, and what it is: [Y-m-d, 'delivery' or 'payment']. Null when the
+     * order is neither sent nor paid.
+     *
+     * @return ?array{string, string}
+     */
+    public function expectedSupplyDate(): ?array
+    {
+        $order = $this->Order();
+        if (!$order->exists()) {
+            return null;
+        }
+        if ($order->Dispatched) {
+            return [date('Y-m-d', strtotime((string) $order->Dispatched)), 'delivery'];
         }
         $paid = $order->Paid ?: null;
         if (!$paid) {
@@ -198,20 +213,25 @@ class ShopInvoice extends DataObject
                 : $order->Payments()->filter('Status', 'Captured')->sort('Created')->first();
             $paid = $payment ? ((string) $payment->LastEdited ?: (string) $payment->Created) : null;
         }
-        if ($paid) {
-            $this->SupplyDate = date('Y-m-d', strtotime((string) $paid));
-            $this->SupplyDateType = 'payment';
-        }
+
+        return $paid ? [date('Y-m-d', strtotime((string) $paid)), 'payment'] : null;
     }
 
     /**
-     * Whether the invoice prints the date of the supply: only when it isn't the date of issue.
+     * Whether the invoice prints the date of supply: when it isn't the date of issue, or always when the country profile says so
+     * (`supply_date: always`, Germany and Austria).
      */
     public function ShowSupplyDate(): bool
     {
+        if (!$this->SupplyDate) {
+            return false;
+        }
+        if (CountryProfile::current()->showsSupplyDateAlways()) {
+            return true;
+        }
         $issued = (string) ($this->Issued ?: DBDatetime::now()->getValue());
 
-        return $this->SupplyDate && date('Y-m-d', strtotime((string) $this->SupplyDate)) !== date('Y-m-d', strtotime($issued));
+        return date('Y-m-d', strtotime((string) $this->SupplyDate)) !== date('Y-m-d', strtotime($issued));
     }
 
     public function SupplyDateLabel(): string

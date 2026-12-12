@@ -37,7 +37,8 @@
         "silvershop-suite/decimal-quantity": "Shows the quantity with its unit on a line.",
         "silvershop-suite/personalisation": "Shows an engraving or other personal text on a line.",
         "silvershop-suite/product-bundles": "Shows the contents of a bundle on a line (1.2 or newer).",
-        "silvershop-suite/store-profile": "Central shop identity (name, address, VAT, logo) shared with shipping labels and other modules."
+        "silvershop-suite/store-profile": "Central shop identity (name, address, VAT, logo) shared with shipping labels and other modules; 1.3 or newer for the company details on documents.",
+        "silvershop-suite/vat-compliance": "EU VAT numbers, intra-Community supplies, reverse charge and exports per line, and the VAT return report (1.6 or newer for the return boxes of BE and FR)."
     },
     "extra": {
         "branch-alias": {

@@ -37,9 +37,15 @@ use SilverStripe\i18n\i18n;
  * @property string $InvoiceSellerCountry
  * @property bool   $InvoiceSmallBusiness
  * @property string $InvoiceIssueOn
+ * @property string $InvoiceLatePaymentRate
+ * @property string $InvoiceEarlyPaymentTerms
+ * @property string $InvoiceTaxNumber
  */
 class InvoiceSettingsExtension extends Extension
 {
+    /** The lang namespace of the texts on documents. */
+    private const DOCUMENT = 'SilverShop\\Invoicing\\Document';
+
     private static array $db = [
         'InvoiceSellerName' => 'Varchar(255)',
         'InvoiceSellerAddress' => 'Text',
@@ -58,6 +64,11 @@ class InvoiceSettingsExtension extends Extension
         'InvoiceSmallBusiness' => 'Boolean',
         // When an invoice is made by itself: payment or dispatch. Empty: what the country profile says (issue_on).
         'InvoiceIssueOn' => 'Varchar(16)',
+        // Since 1.5. Payment terms that a country prints on invoices to businesses (the profile's business_notes; France).
+        'InvoiceLatePaymentRate' => 'Varchar(100)',
+        'InvoiceEarlyPaymentTerms' => 'Varchar(255)',
+        // Since 1.5. The number at the tax office (Germany: Steuernummer), when silvershop-suite/store-profile has none.
+        'InvoiceTaxNumber' => 'Varchar(64)',
     ];
 
     private static array $has_one = [
@@ -96,6 +107,12 @@ class InvoiceSettingsExtension extends Extension
                         'The rules for documents of this country: VAT on shipping, unit prices, required details.'
                     )),
                 TextField::create('InvoiceVatNumber', _t(self::class . '.VAT_NUMBER', 'VAT number')),
+                TextField::create('InvoiceTaxNumber', _t(self::class . '.TAX_NUMBER', 'Tax number'))
+                    ->setDescription(_t(
+                        self::class . '.TAX_NUMBER_DESC',
+                        'The number at the tax office (Germany: Steuernummer). Printed on documents when filled in; in Germany it '
+                        . 'can take the place of the VAT number.'
+                    )),
             ];
 
         $fields->addFieldsToTab($tab, array_merge([
@@ -118,6 +135,7 @@ class InvoiceSettingsExtension extends Extension
                 ->setDescription(_t(self::class . '.PAYMENT_DAYS_DESC', 'Only on an invoice that is not paid yet: prints the last day to pay. 0 prints no date.')),
             TextareaField::create('InvoicePaymentText', _t(self::class . '.PAYMENT_TEXT', 'How to pay'))
                 ->setDescription(_t(self::class . '.PAYMENT_TEXT_DESC', 'Only on an invoice that is not paid yet, such as the bank account and what to mention.')),
+            ...$this->paymentTermFields(),
             TextareaField::create('InvoiceFooterText', _t(self::class . '.FOOTER_TEXT', 'Document footer text'))
                 ->setDescription(_t(self::class . '.FOOTER_TEXT_DESC', 'Payment terms / thank-you note printed at the bottom of every document.')),
             CheckboxField::create('InvoiceAutoOnCapture', _t(self::class . '.AUTO_ON_CAPTURE', 'Automatically create and issue an invoice when a payment is captured'))
@@ -159,6 +177,35 @@ class InvoiceSettingsExtension extends Extension
             ),
         ]);
         $fields->findOrMakeTab($taxTab)->setTitle(_t(self::class . '.TAB_TAX', 'Tax'));
+    }
+
+    /**
+     * The payment terms that the country prints on invoices to businesses: only when its profile has such texts, or when they are
+     * filled in.
+     *
+     * @return list<TextField>
+     */
+    private function paymentTermFields(): array
+    {
+        $owner = $this->getOwner();
+        $isUsed = (bool) CountryProfile::current()->enabled('business_notes')
+            || trim((string) $owner->InvoiceLatePaymentRate . $owner->InvoiceEarlyPaymentTerms) !== '';
+        if (!$isUsed) {
+            return [];
+        }
+
+        return [
+            TextField::create('InvoiceLatePaymentRate', _t(self::class . '.LATE_RATE', 'Late payment interest'))
+                ->setDescription(_t(
+                    self::class . '.LATE_RATE_DESC',
+                    'On invoices to businesses, where the country asks for it (France). Empty: the rate of the law.'
+                )),
+            TextField::create('InvoiceEarlyPaymentTerms', _t(self::class . '.EARLY_TERMS', 'Discount for early payment'))
+                ->setDescription(_t(
+                    self::class . '.EARLY_TERMS_DESC',
+                    'On invoices to businesses, where the country asks for it (France). Empty: none.'
+                )),
+        ];
     }
 
     /**
@@ -274,12 +321,88 @@ class InvoiceSettingsExtension extends Extension
     public function InvoiceRegistrationLabel(): string
     {
         $owner = $this->getOwner();
-        $label = (string) CountryProfile::current()->get('registration_label', '');
+        $label = CountryProfile::text((string) CountryProfile::current()->get('registration_label', ''));
         if ($label === '' && $this->usesStoreProfile() && $owner->hasMethod('StoreRegistrationLabel')) {
             $label = (string) call_user_func([$owner, 'StoreRegistrationLabel'], true);
         }
 
         return $label !== '' ? $label : _t('SilverShop\\Invoicing\\Document.REG', 'Reg.');
+    }
+
+    /**
+     * The company details of the store profile (silvershop-suite/store-profile 1.3) that are filled in, as one line for the
+     * foot of a document, with the labels of the country: "GmbH · Sitz: München · Registergericht: Amtsgericht München ·
+     * Geschäftsführer: Erika Muster". The legal form only when the legal name doesn't already say it. Empty without them.
+     */
+    public function InvoiceCompanyDetails(): string
+    {
+        $owner = $this->getOwner();
+        if (!$owner->hasMethod('StoreCompanyDetails')) {
+            return '';
+        }
+        $details = (array) call_user_func([$owner, 'StoreCompanyDetails']);
+        $profile = CountryProfile::current();
+        $parts = [];
+        $form = (string) ($details['LegalForm'] ?? '');
+        if ($form !== '' && !self::nameHasForm($this->InvoiceSellerNameOrDefault(), $form)) {
+            $parts[] = $form;
+        }
+        if (isset($details['RegisteredOffice'])) {
+            $parts[] = _t(self::DOCUMENT . '.COMPANY_SEAT', 'Registered office: {seat}', ['seat' => $details['RegisteredOffice']]);
+        }
+        if (isset($details['RegisterCourt'])) {
+            $court = (string) $details['RegisterCourt'];
+            $label = CountryProfile::text((string) $profile->get('register_court_label', ''), ['court' => $court]);
+            $parts[] = match (true) {
+                $label === '' => $court,
+                str_contains($label, $court) => $label,
+                default => $label . ' ' . $court,
+            };
+        }
+        if (isset($details['Directors'])) {
+            $parts[] = _t(self::DOCUMENT . '.COMPANY_DIRECTORS', 'Managing directors: {names}', ['names' => $details['Directors']]);
+        }
+        if (isset($details['ShareCapital'])) {
+            $parts[] = _t(self::DOCUMENT . '.COMPANY_CAPITAL', 'Share capital: {capital}', ['capital' => $details['ShareCapital']]);
+        }
+        if (isset($details['BankAccount'])) {
+            $parts[] = _t(self::DOCUMENT . '.COMPANY_BANK', 'Bank account: {account}', ['account' => $details['BankAccount']]);
+        }
+
+        return implode(' · ', $parts);
+    }
+
+    /**
+     * Whether a legal name already has its legal form as a word of its own ("Example GmbH", "Voorbeeld B.V." for BV).
+     */
+    private static function nameHasForm(string $name, string $form): bool
+    {
+        $plain = static fn (string $text): string => str_replace('.', '', mb_strtolower(trim($text)));
+        $form = $plain($form);
+
+        return $form !== '' && (bool) preg_match('/(^|[^\\p{L}])' . preg_quote($form, '/') . '($|[^\\p{L}])/u', $plain($name));
+    }
+
+    /**
+     * The number at the tax office (Germany: Steuernummer): of the store profile (1.3) when it has one, else our own. Empty when
+     * neither is filled in.
+     */
+    public function InvoiceTaxNumberOrDefault(): string
+    {
+        $owner = $this->getOwner();
+        $own = $this->usesStoreProfile() && $owner->hasField('TaxNumber') ? trim((string) $owner->getField('TaxNumber')) : '';
+
+        return $own !== '' ? $own : trim((string) $owner->InvoiceTaxNumber);
+    }
+
+    /**
+     * Its label on a document: of the country profile ("Steuernummer" in Germany), else "Tax number".
+     */
+    public function InvoiceTaxNumberLabel(): string
+    {
+        $label = CountryProfile::text((string) CountryProfile::current()->get('tax_number_label', ''));
+
+        return $label !== '' ? $label : _t(self::DOCUMENT . '.TAX_NUMBER', 'Tax number');
     }
 
     /**

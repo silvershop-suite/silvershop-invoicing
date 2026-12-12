@@ -86,6 +86,14 @@
     table.foot { width: 100%; margin-top: 24px; border-top: 1px solid #e7e9ee; page-break-inside: avoid; }
     table.foot td { padding-top: 12px; color: #6b7280; font-size: 12px; vertical-align: top; }
     td.foot__right { text-align: right; }
+    table.foot td.foot__company { padding-top: 6px; font-size: 10.5px; line-height: 1.5; }
+    /* Since 1.5: a long title (German "Rechnungskorrektur") a little smaller, so the name of the shop stays on one line; the texts
+       of the country compact, so they stay on the first page. */
+    .doc__title--long { font-size: 18px; letter-spacing: .08em; }
+    /* Unit prices with and without VAT (Belgium): the headers of the amounts may take two lines, so the description keeps room. */
+    table.lines--both th.num { white-space: normal; width: 13%; }
+    .doc__note--country { margin-top: 8px; padding: 6px 12px; font-size: 11px; line-height: 1.4; }
+    .doc__note--country p { margin: 0; }
 
     @page { margin: 18mm; }
 </style>

@@ -26,6 +26,7 @@ use SilverStripe\Model\List\ArrayList;
 use SilverStripe\Omnipay\Model\Payment;
 use SilverStripe\ORM\DataObject;
 use SilverStripe\ORM\DB;
+use SilverStripe\ORM\FieldType\DBDate;
 use SilverStripe\ORM\FieldType\DBDatetime;
 use SilverStripe\ORM\FieldType\DBField;
 use SilverStripe\i18n\i18n;
@@ -54,6 +55,20 @@ trait NumberedImmutableDocument
     private static int $number_padding = 5;
 
     private static int $number_start = 1;
+
+    /**
+     * Since 1.5. The month in which the year of a 'year' series starts: 1 for the calendar year, 4 for April to March. Null takes
+     * the country profile's `number_year_start_month`. A fiscal year is named after the year it starts in.
+     */
+    private static ?int $number_year_start_month = null;
+
+    /**
+     * Since 1.5. Your own form of the number, with {prefix}, {year} (the year of the series), {fy} (2026, or 2026-27 for a
+     * fiscal year) and {number} (with its padding), e.g. '{prefix}{number}/{year}'. The series starts again when what is around
+     * {number} changes. Empty: '{prefix}{year}-{number}' for a 'year' series and '{prefix}{number}' for a 'continuous' one, as
+     * before. A number that exists already is never given again: the series goes on to the next one.
+     */
+    private static string $number_pattern = '';
 
     /**
      * Fields allowed to change after a document is issued. The financial content stays frozen; these
@@ -582,15 +597,53 @@ trait NumberedImmutableDocument
         $padding = max(1, (int) $this->config()->get('number_padding'));
         $start = max(1, (int) $this->config()->get('number_start'));
         $yearly = $this->config()->get('number_series') !== 'continuous';
+        $pattern = trim((string) $this->config()->get('number_pattern'));
 
         $issued = (string) $this->Issued ?: DBDatetime::now()->getValue();
-        $year = (int) date('Y', strtotime($issued));
+        [$year, $fiscalYear] = self::numberYear($issued, $this->numberYearStartMonth());
+        $tokens = ['{prefix}' => $prefix, '{year}' => (string) $year, '{fy}' => $fiscalYear];
 
-        $seriesKey = rtrim($prefix, '-') . ($yearly ? '-' . $year : '');
-        $next = DocumentNumberSequence::reserve($seriesKey, $start);
-        $sequence = str_pad((string) $next, $padding, '0', STR_PAD_LEFT);
+        // Without a pattern of its own the series is named as before 1.5, so a series that has numbers goes on.
+        $seriesKey = $pattern === ''
+            ? rtrim($prefix, '-') . ($yearly ? '-' . $year : '')
+            : trim(strtr(str_replace('{number}', '', $pattern), $tokens), '-/ ');
+        $pattern = $pattern !== '' ? $pattern : ($yearly ? '{prefix}{year}-{number}' : '{prefix}{number}');
 
-        return $yearly ? $prefix . $year . '-' . $sequence : $prefix . $sequence;
+        for ($tries = 0; $tries < 1000; $tries++) {
+            $next = DocumentNumberSequence::reserve($seriesKey, $start);
+            $number = strtr($pattern, $tokens + ['{number}' => str_pad((string) $next, $padding, '0', STR_PAD_LEFT)]);
+            if (!static::get()->filter('Number', $number)->exists()) {
+                return $number;
+            }
+        }
+
+        throw ValidationException::create('There is no free number in the series ' . $seriesKey . '.');
+    }
+
+    /**
+     * The month in which the year of the series starts: of this class, else of the country profile.
+     */
+    private function numberYearStartMonth(): int
+    {
+        $month = (int) $this->config()->get('number_year_start_month');
+
+        return $month >= 1 && $month <= 12 ? $month : CountryProfile::current()->numberYearStartMonth();
+    }
+
+    /**
+     * The year of the series for a date: the year in which its (fiscal) year starts, and its name ("2026", or "2026-27").
+     *
+     * @return array{int, string}
+     */
+    public static function numberYear(string $date, int $startMonth = 1): array
+    {
+        $time = strtotime($date) ?: time();
+        $year = (int) date('Y', $time);
+        if ($startMonth > 1 && (int) date('n', $time) < $startMonth) {
+            $year--;
+        }
+
+        return [$year, $startMonth > 1 ? $year . '-' . substr((string) ($year + 1), -2) : (string) $year];
     }
 
     public function canEdit($member = null): bool
@@ -840,6 +893,99 @@ trait NumberedImmutableDocument
     public function PricesIncludeVat(): bool
     {
         return !array_filter($this->Lines()->toArray(), [DocumentVat::class, 'isAddedVat']);
+    }
+
+    /**
+     * The texts that the rules of the country ask for under the totals, each with Text: for a business customer on an invoice
+     * (the profile's `business_notes`, such as the payment terms in France), and on a credit memo that shows VAT
+     * (`credit_memo_notes`, such as Belgium's "VAT to be repaid"). None on a document from before version 1.3.
+     */
+    public function CountryNotes(): ArrayList
+    {
+        $notes = ArrayList::create();
+        if ($this->IsFromBefore13()) {
+            return $notes;
+        }
+        $profile = CountryProfile::current();
+        $keys = [];
+        if ($this instanceof ShopInvoice && $this->IsBusinessBuyer()) {
+            $keys = $profile->enabled('business_notes');
+        } elseif ($this instanceof ShopCreditMemo && $this->showsVat()) {
+            $keys = $profile->enabled('credit_memo_notes');
+        }
+        if (!$keys) {
+            return $notes;
+        }
+
+        $config = SiteConfig::current_site_config();
+        $payment = $this->PrintedPayment();
+        $due = $payment->PayBy ?: DBDate::create()->setValue((string) ($this->Issued ?: DBDatetime::now()->getValue()));
+        $terms = trim((string) $config->getField('InvoiceEarlyPaymentTerms'));
+        $rate = trim((string) $config->getField('InvoiceLatePaymentRate'));
+        // Without the shop's own terms: those of the profile, such as the rate of the law.
+        $injection = [
+            'date' => (string) $due->Nice(),
+            'terms' => $terms !== '' ? $terms : CountryProfile::text((string) $profile->get('early_payment_default', '')),
+            'rate' => $rate !== '' ? $rate : CountryProfile::text((string) $profile->get('late_payment_default', '')),
+        ];
+        foreach ($keys as $key) {
+            $text = CountryProfile::text($key, $injection);
+            if ($text !== '') {
+                $notes->push(ArrayData::create(['Text' => $text]));
+            }
+        }
+
+        return $notes;
+    }
+
+    /**
+     * Whether the title of the document is long in the language it is made in (German "Rechnungskorrektur"): the template makes it
+     * a little smaller, so the name of the shop stays on one line.
+     */
+    public function HasLongTitle(): bool
+    {
+        $title = $this instanceof ShopInvoice
+            ? _t('SilverShop\\Invoicing\\Document.INVOICE_TITLE', 'Invoice')
+            : _t('SilverShop\\Invoicing\\Document.CREDITMEMO_TITLE', 'Credit Memo');
+
+        return mb_strlen($title) > 15;
+    }
+
+    /**
+     * Whether the document has VAT in its table: a rate with VAT, not only categories without it.
+     */
+    public function showsVat(): bool
+    {
+        if ($this->getField('SmallBusiness')) {
+            return false;
+        }
+        foreach (DocumentVat::table($this->Lines()->toArray(), $this->isReverseCharged()) as [, $vat]) {
+            if (Amount::cents($vat) !== 0) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * For staff: until when an issued document has to be kept, from the country profile's `retention_years`. Empty when the
+     * profile doesn't say.
+     */
+    public function KeepUntil(): string
+    {
+        $profile = CountryProfile::current();
+        $until = $this->isIssued() ? $profile->keepUntil((string) $this->Issued) : null;
+
+        if (!$until) {
+            return '';
+        }
+
+        return _t(
+            'SilverShop\\Invoicing\\Document.KEEP_UNTIL_VALUE',
+            '{date} ({years} years from the end of the year of issue)',
+            ['date' => DBDate::create()->setValue($until)->Nice(), 'years' => $profile->retentionYears()]
+        );
     }
 
     /**
@@ -1098,6 +1244,11 @@ trait NumberedImmutableDocument
             // What is true now, next to what the document says: that can't change any more.
             $isIssued = $this->isIssued();
             $summary = array_filter([
+                $isIssued && $this->KeepUntil() !== '' ? ReadonlyField::create(
+                    'SummaryKeepUntil',
+                    _t('SilverShop\\Invoicing\\Document.KEEP_UNTIL', 'Keep until'),
+                    $this->KeepUntil()
+                ) : null,
                 $isIssued ? ReadonlyField::create(
                     'SummaryFrozen',
                     _t('SilverShop\\Invoicing\\Document.FROZEN', 'Recorded'),
