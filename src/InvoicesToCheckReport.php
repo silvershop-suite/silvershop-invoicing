@@ -126,7 +126,7 @@ class InvoicesToCheckReport extends Report
         // A shop that makes its invoices itself, per delivery, has paid orders that aren't invoiced yet all the time.
         $isAutomatic = ShopInvoice::config()->get('auto_invoice_on_capture')
             && SiteConfig::current_site_config()->InvoiceAutoOnCapture
-            && CountryProfile::current()->issueOn() === 'payment';
+            && in_array(CountryProfile::current()->issueOn(), ['payment', 'placement'], true);
         $notInvoiced = $isAutomatic
             ? ' OR (COALESCE("Sums"."Paid", 0) - (' . $invoiced . ') > 0.004 AND ' . $total . ' - (' . $invoiced . ') > 0.004'
                 . ' AND "SilverShop_Order"."Status" NOT IN (\'AdminCancelled\', \'MemberCancelled\'))'

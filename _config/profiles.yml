@@ -19,8 +19,8 @@ SilverShop\Invoicing\CountryProfile:
       # The unit price on a document: net_for_business (without VAT for a business, with VAT for a consumer), net, gross or
       # both. A business is a customer with a VAT number or a company name.
       unit_price_display: gross
-      # When an invoice is made by itself: payment (when a payment is captured), dispatch (when the order is sent; an order
-      # with nothing to send at payment), or manual.
+      # When an invoice is made by itself: placement (when the order is placed, paid or not; since 1.7), payment (when a
+      # payment is captured), dispatch (when the order is sent; an order with nothing to send at payment), or manual.
       issue_on: payment
       # What a document needs before it is issued. Seller: LegalName, Address, VatNumber, RegistrationNumber. Buyer, for a
       # business: Address.

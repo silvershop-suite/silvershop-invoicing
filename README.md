@@ -290,7 +290,7 @@ before 1.4. A profile builds on `eu` and `generic`.
 | `ancillary_vat` | VAT on shipping and other costs: `follow_goods`, `highest`, `fixed`, `none` | follow_goods | follow_goods | none |
 | `ancillary_modifiers` | Which costs (`OrderModifier` classes) | shipping | shipping | shipping |
 | `unit_price_display` | `net_for_business`, `net`, `gross`, `both` | net_for_business | net_for_business | gross |
-| `issue_on` | When an invoice is made by itself: `payment`, `dispatch`, `manual` | payment | payment | payment |
+| `issue_on` | When an invoice is made by itself: `placement` (1.7), `payment`, `dispatch`, `manual` | payment | payment | payment |
 | `required_seller_fields` | `LegalName`, `Address`, `VatNumber`, `RegistrationNumber` | all four | first three | none |
 | `recommended_seller_fields` | The same, and the [company details](#company-details), as a warning (1.5) | | | |
 | `required_buyer_fields` | For a business: `Address` | Address | Address | none |
@@ -430,10 +430,18 @@ has its country's name ("KVK 12345678").
 An invoice records the **date of supply**: when the order was sent (core's `Dispatched`, recorded when the status becomes Sent),
 else when it was paid. It is printed only when it isn't the date of the invoice (article 226(7)). Staff can fill it in on a draft.
 
-`issue_on` says when an invoice is made by itself: `payment` (as before), `dispatch` (when the order is sent; an order with nothing
-to send at the payment), or `manual`. The setting **Automatically create and issue an invoice** stays the switch for all of it.
-Shop staff can choose at payment or at dispatch under **Settings → Shop → Invoicing → When the invoice is made**; that wins over the
-profile, and empty follows it.
+`issue_on` says when an invoice is made by itself: `placement` (since 1.7: when the order is placed, also when it isn't paid yet,
+such as a bank transfer or a business customer on account), `payment` (as before), `dispatch` (when the order is sent; an order with
+nothing to send at the payment), or `manual`. With `placement` a later payment is counted on that invoice; an online payment comes
+before the placement and makes the invoice then, so there is still one. Where every invoice prints its date of supply (Germany,
+Austria) an order that is neither paid nor sent has no date yet: its invoice comes at the payment or at dispatch, whichever is
+first. The setting **Create and issue invoices automatically**
+stays the switch for all of it. Shop staff can choose at placement, at payment or at dispatch under **Settings → Shop → Invoicing →
+When the invoice is made**; that wins over the profile, and empty follows it.
+
+Since 1.7, when an order that nobody paid for is cancelled (AdminCancelled or MemberCancelled), each of its issued invoices is
+cancelled with a reversing credit memo, as the invoice's **Cancel invoice** does, and emailed when invoices are. Only while invoices
+are made by themselves. An order with money paid is left to staff: its refund makes the credit memo.
 **Reports → Shipped, not yet invoiced** lists the orders that are sent and not fully invoiced, with the last day for the invoice
 (Netherlands: the 15th of the month after the supply).
 
@@ -591,6 +599,8 @@ A copy of `Includes/DocumentStyle.ss` needs the rules for `lines--detailed` and 
 - **`Tax\AncillaryCosts`** — the VAT of shipping and other costs.
 - **`Check\DocumentValidator`** / **`Check\ProfileDocumentValidator`** — the checks before issuing.
 - **`OrderSupplyExtension`** — records the dispatch date, and issues the invoice at dispatch with `issue_on: dispatch`.
+- **`OrderPlacementExtension`** — issues the invoice when the order is placed with `issue_on: placement` (1.7).
+- **`OrderCancellationExtension`** — cancels the invoices of a cancelled order that isn't paid, with a credit memo (1.7).
 - **`InvoiceAdmin`** (`/admin/invoices`) — global, filterable, Order/Customer columns, CSV export, no import.
 
 ## Hooks for other modules

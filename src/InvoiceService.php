@@ -87,9 +87,13 @@ class InvoiceService
     }
 
     /**
-     * Whether an invoice is made by itself at this moment ("payment" or "dispatch"). Both switches must allow it (the YAML
-     * `ShopInvoice.auto_invoice_on_capture` and the setting under Settings → Shop → Invoicing), and the profile's `issue_on`
-     * says when: at payment, at dispatch (an order with nothing to send at payment), or never.
+     * Whether an invoice is made by itself at this moment ("placement", "payment" or "dispatch"). Both switches must allow it
+     * (the YAML `ShopInvoice.auto_invoice_on_capture` and the setting under Settings → Shop → Invoicing), and the profile's
+     * `issue_on` says when: when the order is placed (paid or not), at payment, at dispatch (an order with nothing to send at
+     * payment), or never. With "placement" a payment still asks: it is then counted on the invoice of the placement, or makes
+     * the invoice when the placement made none (an online payment comes before the placement). Where every invoice prints its
+     * date of supply (`supply_date: always`, Germany and Austria) and the order is neither paid nor sent, the placement makes
+     * none: the invoice comes at the payment or at dispatch, whichever is first.
      */
     public static function issuesAutomaticallyOn(string $moment, Order $order): bool
     {
@@ -99,10 +103,27 @@ class InvoiceService
         $issueOn = CountryProfile::current()->issueOn();
 
         return match ($moment) {
-            'payment' => $issueOn === 'payment' || ($issueOn === 'dispatch' && !self::hasGoods($order)),
-            'dispatch' => $issueOn === 'dispatch',
+            'placement' => $issueOn === 'placement' && !(self::waitsForSupply($issueOn) && !self::knowsSupplyDate($order)),
+            'payment' => in_array($issueOn, ['payment', 'placement'], true) || ($issueOn === 'dispatch' && !self::hasGoods($order)),
+            'dispatch' => $issueOn === 'dispatch' || self::waitsForSupply($issueOn),
             default => false,
         };
+    }
+
+    /**
+     * At placement, where every invoice has to print its date of supply: it waits for the payment or the dispatch.
+     */
+    private static function waitsForSupply(string $issueOn): bool
+    {
+        return $issueOn === 'placement' && CountryProfile::current()->showsSupplyDateAlways();
+    }
+
+    /**
+     * Whether an invoice made now would know its date of supply: the order is sent or paid.
+     */
+    private static function knowsSupplyDate(Order $order): bool
+    {
+        return ShopInvoice::create(['OrderID' => $order->ID])->expectedSupplyDate() !== null;
     }
 
     /**

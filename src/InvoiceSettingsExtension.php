@@ -62,7 +62,8 @@ class InvoiceSettingsExtension extends Extension
         'InvoiceSellerCountry' => 'Varchar(2)',
         // The small business scheme (KOR in the Netherlands): documents show no VAT.
         'InvoiceSmallBusiness' => 'Boolean',
-        // When an invoice is made by itself: payment or dispatch. Empty: what the country profile says (issue_on).
+        // When an invoice is made by itself: placement (since 1.7), payment or dispatch. Empty: what the country profile says
+        // (issue_on).
         'InvoiceIssueOn' => 'Varchar(16)',
         // Since 1.5. Payment terms that a country prints on invoices to businesses (the profile's business_notes; France).
         'InvoiceLatePaymentRate' => 'Varchar(100)',
@@ -138,11 +139,11 @@ class InvoiceSettingsExtension extends Extension
             ...$this->paymentTermFields(),
             TextareaField::create('InvoiceFooterText', _t(self::class . '.FOOTER_TEXT', 'Document footer text'))
                 ->setDescription(_t(self::class . '.FOOTER_TEXT_DESC', 'Payment terms / thank-you note printed at the bottom of every document.')),
-            CheckboxField::create('InvoiceAutoOnCapture', _t(self::class . '.AUTO_ON_CAPTURE', 'Automatically create and issue an invoice when a payment is captured'))
-                ->setDescription(_t(self::class . '.AUTO_ON_CAPTURE_DESC', 'On: paid orders get a finalised invoice automatically. The first payment gives one invoice for the whole order, and later payments are counted on it. Off: staff create invoices manually (as drafts) from each order.')),
+            CheckboxField::create('InvoiceAutoOnCapture', _t(self::class . '.AUTO_ON_CAPTURE', 'Create and issue invoices automatically'))
+                ->setDescription(_t(self::class . '.AUTO_ON_CAPTURE_DESC', 'On: an order gets a finalised invoice by itself, at the moment chosen below. Later payments are counted on it. When an order that isn\'t paid is cancelled, its invoice is cancelled with a credit memo. Off: staff create invoices by hand (as drafts) from each order.')),
             $this->issueOnField(),
             CheckboxField::create('InvoiceEmailOnIssue', _t(self::class . '.EMAIL_ON_ISSUE', 'Email the invoice to the customer when it is issued'))
-                ->setDescription(_t(self::class . '.EMAIL_ON_ISSUE_DESC', 'Automatically emails the PDF to the order email on capture. You can also email manually from each document.')),
+                ->setDescription(_t(self::class . '.EMAIL_ON_ISSUE_DESC', 'Emails the PDF to the order email when an invoice is issued by itself. You can also email by hand from each document.')),
             CheckboxField::create('InvoiceUseCustomerLocale', _t(self::class . '.USE_CUSTOMER_LOCALE', 'Issue documents in the customer\'s language'))
                 ->setDescription(_t(self::class . '.USE_CUSTOMER_LOCALE_DESC', 'On: each invoice / credit memo is written and rendered in the order\'s locale (falling back to the shop language). Off: all documents use the shop language.')),
         ]));
@@ -209,7 +210,8 @@ class InvoiceSettingsExtension extends Extension
     }
 
     /**
-     * When an invoice is made by itself: at payment or when the order is sent. Empty follows the country profile.
+     * When an invoice is made by itself: when the order is placed, at payment or when the order is sent. Empty follows the
+     * country profile.
      */
     private function issueOnField(): DropdownField
     {
@@ -217,6 +219,7 @@ class InvoiceSettingsExtension extends Extension
         $default = $moments[CountryProfile::current()->profileIssueOn()] ?? '';
 
         return DropdownField::create('InvoiceIssueOn', _t(self::class . '.ISSUE_ON', 'When the invoice is made'), [
+            'placement' => $moments['placement'],
             'payment' => $moments['payment'],
             'dispatch' => $moments['dispatch'],
         ])
@@ -225,7 +228,7 @@ class InvoiceSettingsExtension extends Extension
             ]))
             ->setDescription(_t(
                 self::class . '.ISSUE_ON_DESC',
-                'Only when the invoice is made by itself (above). An order with nothing to send, such as a download, is invoiced at payment.'
+                'Only when invoices are made by themselves (above). When the order is placed: also orders that are not paid yet, such as a bank transfer. When the order is sent: an order with nothing to send, such as a download, is invoiced at payment.'
             ));
     }
 
@@ -235,6 +238,7 @@ class InvoiceSettingsExtension extends Extension
     public static function issueMoments(): array
     {
         return [
+            'placement' => _t(self::class . '.ISSUE_ON_PLACEMENT', 'When the order is placed'),
             'payment' => _t(self::class . '.ISSUE_ON_PAYMENT', 'When the payment is received'),
             'dispatch' => _t(self::class . '.ISSUE_ON_DISPATCH', 'When the order is sent'),
             'manual' => _t(self::class . '.ISSUE_ON_MANUAL', 'Only by hand'),

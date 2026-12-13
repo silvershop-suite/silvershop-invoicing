@@ -8,6 +8,8 @@ SilverShop\Model\Order:
     - SilverShop\Invoicing\OrderInvoiceExtension
     - SilverShop\Invoicing\OrderNumberingExtension
     - SilverShop\Invoicing\OrderSupplyExtension
+    - SilverShop\Invoicing\OrderPlacementExtension
+    - SilverShop\Invoicing\OrderCancellationExtension
   # Optional per-year, gap-free order references (ORD-2026-00001). Off by default; enable in project config.
   order_numbering_enabled: false
   order_number_prefix: 'ORD-'

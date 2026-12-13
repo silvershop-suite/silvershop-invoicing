@@ -173,17 +173,17 @@ final class CountryProfile
         $config = SiteConfig::current_site_config();
         $moment = $config->hasField('InvoiceIssueOn') ? trim((string) $config->getField('InvoiceIssueOn')) : '';
 
-        return in_array($moment, ['payment', 'dispatch'], true) ? $moment : $this->profileIssueOn();
+        return in_array($moment, ['placement', 'payment', 'dispatch'], true) ? $moment : $this->profileIssueOn();
     }
 
     /**
-     * When the profile itself makes an invoice by itself (`issue_on`): payment, dispatch or manual.
+     * When the profile itself makes an invoice by itself (`issue_on`): placement (since 1.7), payment, dispatch or manual.
      */
     public function profileIssueOn(): string
     {
         $moment = (string) $this->get('issue_on', 'payment');
 
-        return in_array($moment, ['payment', 'dispatch', 'manual'], true) ? $moment : 'payment';
+        return in_array($moment, ['placement', 'payment', 'dispatch', 'manual'], true) ? $moment : 'payment';
     }
 
     /**
