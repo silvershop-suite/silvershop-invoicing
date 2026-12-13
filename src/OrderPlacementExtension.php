@@ -18,20 +18,23 @@ use Throwable;
  */
 class OrderPlacementExtension extends Extension
 {
-    private bool $isPlacedNow = false;
+    use NotedPerOrder;
 
+    /**
+     * Noted for this order only. Core saves the order right after this hook, so the note can't be cleared when a save starts;
+     * when that save fails, only a later save of this same order (placed in memory) acts on it.
+     */
     protected function onPlaceOrder(): void
     {
-        $this->isPlacedNow = true;
+        $this->note($this->getOwner());
     }
 
     protected function onAfterWrite(): void
     {
-        if (!$this->isPlacedNow) {
+        $order = $this->getOwner();
+        if (!$this->takeNote($order)) {
             return;
         }
-        $this->isPlacedNow = false;
-        $order = $this->getOwner();
         if (!InvoiceService::issuesAutomaticallyOn('placement', $order)) {
             return;
         }

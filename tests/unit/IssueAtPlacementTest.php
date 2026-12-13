@@ -173,6 +173,84 @@ class IssueAtPlacementTest extends SapphireTest
     }
 
     /**
+     * Silverstripe makes one instance of an extension for all orders. A placement whose save never completed (an error after
+     * core's `onPlaceOrder`) may not invoice the next order that is saved.
+     */
+    public function testAFailedPlacementInvoicesNoOtherOrder(): void
+    {
+        $this->dutchShop();
+        $other = $this->place($this->cart());
+        $this->assertSame([], $this->invoices($other), 'placed while invoices came at the payment');
+        $this->shop(['InvoiceIssueOn' => 'placement']);
+
+        $failed = $this->cart();
+        $failed->extend('onPlaceOrder');
+
+        $other = $this->reload($other);
+        $other->Notes = 'Leave at the door';
+        $other->write();
+        $this->assertSame([], $this->invoices($other), 'placed before: not now');
+    }
+
+    /**
+     * The same for a dispatch: the status change was noted, the save failed, and another order is saved.
+     */
+    public function testAFailedDispatchInvoicesNoOtherOrder(): void
+    {
+        $this->dutchShop();
+        \SilverStripe\Core\Config\Config::modify()->merge(CountryProfile::class, 'profiles', ['NL' => ['issue_on' => 'dispatch']]);
+        $failed = $this->mugs();
+        $this->purchase($failed, 50);
+        $other = $this->mugs();
+        $this->purchase($other, 50);
+        $this->assertSame([], $this->invoices($other), 'waits for the dispatch');
+
+        [$from, $to] = ['Paid', 'Sent'];
+        $this->reload($failed)->extend('onStatusChange', $from, $to);
+
+        $other = $this->reload($other);
+        $other->Notes = 'Leave at the door';
+        $other->write();
+        $this->assertSame([], $this->invoices($other), 'not sent: no invoice');
+    }
+
+    /**
+     * And for a cancellation: another order's invoice is not cancelled.
+     */
+    public function testAFailedCancellationCreditsNoOtherOrder(): void
+    {
+        $this->dutchShop(['InvoiceIssueOn' => 'placement']);
+        $failed = $this->place($this->cart());
+        $other = $this->place($this->cart());
+        $this->assertCount(1, $this->invoices($other));
+
+        [$from, $to] = ['Unpaid', 'AdminCancelled'];
+        $failed->extend('onStatusChange', $from, $to);
+
+        $other = $this->reload($other);
+        $other->Notes = 'Leave at the door';
+        $other->write();
+        $this->assertSame([], $this->memos($other), 'not cancelled: its invoice stands');
+    }
+
+    /**
+     * A save of the order itself starts clean: a cancellation noted by a save that failed doesn't count when the order is
+     * saved again without being cancelled.
+     */
+    public function testAFailedCancellationIsForgottenByTheNextSave(): void
+    {
+        $this->dutchShop(['InvoiceIssueOn' => 'placement']);
+        $order = $this->place($this->cart());
+        $this->assertCount(1, $this->invoices($order));
+
+        [$from, $to] = ['Unpaid', 'AdminCancelled'];
+        $order->extend('onStatusChange', $from, $to);
+        $order->Notes = 'Leave at the door';
+        $order->write();
+        $this->assertSame([], $this->memos($order), 'still Unpaid: its invoice stands');
+    }
+
+    /**
      * An order that is still a cart.
      */
     private function cart(): Order

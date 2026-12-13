@@ -18,23 +18,34 @@ use Throwable;
  */
 class OrderCancellationExtension extends Extension
 {
+    use NotedPerOrder;
+
     private const CANCELLED = ['AdminCancelled', 'MemberCancelled'];
 
-    private bool $isCancelledNow = false;
+    /**
+     * A save starts clean: a cancellation noted by an earlier save of this order that failed doesn't count. Runs before core's
+     * status transition (`Order::onBeforeWrite()` calls the extensions first).
+     */
+    protected function onBeforeWrite(): void
+    {
+        $this->forget($this->getOwner());
+    }
 
     protected function onStatusChange($fromStatus, $toStatus): void
     {
-        $this->isCancelledNow = in_array((string) $toStatus, self::CANCELLED, true)
-            && !in_array((string) $fromStatus, self::CANCELLED, true);
+        if (in_array((string) $toStatus, self::CANCELLED, true) && !in_array((string) $fromStatus, self::CANCELLED, true)) {
+            $this->note($this->getOwner());
+        } else {
+            $this->forget($this->getOwner());
+        }
     }
 
     protected function onAfterWrite(): void
     {
-        if (!$this->isCancelledNow) {
+        $order = $this->getOwner();
+        if (!$this->takeNote($order)) {
             return;
         }
-        $this->isCancelledNow = false;
-        $order = $this->getOwner();
         $config = SiteConfig::current_site_config();
         if (!ShopInvoice::config()->get('auto_invoice_on_capture') || !$config->InvoiceAutoOnCapture) {
             return;

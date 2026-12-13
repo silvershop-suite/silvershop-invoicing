@@ -17,7 +17,16 @@ use Throwable;
  */
 class OrderSupplyExtension extends Extension
 {
-    private bool $isSentNow = false;
+    use NotedPerOrder;
+
+    /**
+     * A save starts clean: a dispatch noted by an earlier save of this order that failed doesn't count. Runs before core's
+     * status transition (`Order::onBeforeWrite()` calls the extensions first).
+     */
+    protected function onBeforeWrite(): void
+    {
+        $this->forget($this->getOwner());
+    }
 
     protected function onStatusChange($fromStatus, $toStatus): void
     {
@@ -28,16 +37,15 @@ class OrderSupplyExtension extends Extension
         if (!$order->Dispatched) {
             $order->Dispatched = DBDatetime::now()->getValue();
         }
-        $this->isSentNow = true;
+        $this->note($order);
     }
 
     protected function onAfterWrite(): void
     {
-        if (!$this->isSentNow) {
+        $order = $this->getOwner();
+        if (!$this->takeNote($order)) {
             return;
         }
-        $this->isSentNow = false;
-        $order = $this->getOwner();
         if (!InvoiceService::issuesAutomaticallyOn('dispatch', $order)) {
             return;
         }
